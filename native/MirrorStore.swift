@@ -803,6 +803,7 @@ final class MirrorStore: ObservableObject {
         // Letters travel as text too, so a host input method (Pinyin...) never
         // leaks raw keys; the title bar build pastes non-ASCII text.
         arguments.append("--prefer-text")
+        if PhoneSettings.hideSoftKeyboard { arguments.append("--hide-soft-keyboard") }
         // The phone stays lit while mirrored (its own timeout comes back after).
         if PhoneSettings.stayAwake { arguments.append("--screen-off-timeout=1800") }
         if PhoneSettings.lockOnClose { arguments.append("--power-off-on-close") }
@@ -818,6 +819,7 @@ final class MirrorStore: ObservableObject {
         environment["MIRRORDECK_SESSION_TOKEN"] = actionToken
         environment["MIRRORDECK_RECORDING"] = "0"
         environment["MIRRORDECK_ARROW_SWIPE"] = Self.arrowSwipe ? "1" : "0"
+        environment["MIRRORDECK_ENTER_NEWLINE"] = PhoneSettings.enterNewline ? "1" : "0"
         // The first mirror after installing points at the ⌘/ shortcut sheet.
         if !UserDefaults.standard.bool(forKey: "tips.shortcutSheet") {
             UserDefaults.standard.set(true, forKey: "tips.shortcutSheet")

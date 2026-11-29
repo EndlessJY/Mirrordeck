@@ -94,6 +94,7 @@ enum {
     OPT_AUDIO_DUP,
     OPT_AUDIO_UID,
     OPT_AUDIO_START_MUTED,
+    OPT_HIDE_SOFT_KEYBOARD,
     OPT_GAMEPAD,
     OPT_NEW_DISPLAY,
     OPT_LIST_APPS,
@@ -220,6 +221,13 @@ static const struct sc_option options[] = {
         .longopt = "audio-start-muted",
         .text = "Connect the audio stream without starting device audio "
                 "capture until unmuted via control message.",
+    },
+    {
+        // LANADB: suppress on-screen soft keyboard while keeping SDK text input.
+        .longopt_id = OPT_HIDE_SOFT_KEYBOARD,
+        .longopt = "hide-soft-keyboard",
+        .text = "Register a dummy UHID keyboard and temporarily disable "
+                "show_ime_with_hard_keyboard so the phone soft keyboard stays hidden.",
     },
     {
         .longopt_id = OPT_AUDIO_ENCODER,
@@ -2968,6 +2976,9 @@ parse_args_with_getopt(struct scrcpy_cli_args *args, int argc, char *argv[],
             }
             case OPT_AUDIO_START_MUTED:
                 opts->audio_start_muted = true;
+                break;
+            case OPT_HIDE_SOFT_KEYBOARD:
+                opts->hide_soft_keyboard = true;
                 break;
             case 'G':
                 opts->gamepad_input_mode = SC_GAMEPAD_INPUT_MODE_UHID_OR_AOA;

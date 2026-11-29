@@ -424,6 +424,25 @@ sc_lanadb_flush_pending(void) {
     lanadb_flush_pending();
 }
 
+uint32_t
+sc_lanadb_ms_since_last_paste(void) {
+    if (!lanadb_paste_ready) {
+        return UINT32_MAX;
+    }
+    sc_mutex_lock(&lanadb_paste_mutex);
+    sc_tick last = lanadb_last_paste;
+    sc_mutex_unlock(&lanadb_paste_mutex);
+    if (!last) {
+        return UINT32_MAX;
+    }
+    sc_tick now = sc_tick_now();
+    if (now <= last) {
+        return 0;
+    }
+    uint64_t ms = SC_TICK_TO_MS(now - last);
+    return ms > UINT32_MAX ? UINT32_MAX : (uint32_t) ms;
+}
+
 static void
 sc_key_processor_process_key(struct sc_key_processor *kp,
                              const struct sc_key_event *event,

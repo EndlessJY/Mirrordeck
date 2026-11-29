@@ -95,6 +95,8 @@ public class Controller implements AsyncProcessor, VirtualDisplayListener {
     private final boolean clipboardAutosync;
     private final boolean powerOn;
     private final boolean keepActive;
+    // LANADB: allow graceful fallback if /dev/uhid is unavailable when only used to hide IME.
+    private final boolean hideSoftKeyboard;
 
     private final KeyCharacterMap charMap = KeyCharacterMap.load(KeyCharacterMap.VIRTUAL_KEYBOARD);
 
@@ -128,6 +130,7 @@ public class Controller implements AsyncProcessor, VirtualDisplayListener {
             this.clipboardAutosync = false;
             this.powerOn = false;
             this.keepActive = false;
+            this.hideSoftKeyboard = false;
             return;
         }
 
@@ -136,6 +139,7 @@ public class Controller implements AsyncProcessor, VirtualDisplayListener {
         this.clipboardAutosync = options.getClipboardAutosync();
         this.powerOn = options.getPowerOn();
         this.keepActive = options.getKeepActive();
+        this.hideSoftKeyboard = options.getHideSoftKeyboard();
         initPointers();
         sender = new DeviceMessageSender(controlChannel);
 
@@ -410,7 +414,17 @@ public class Controller implements AsyncProcessor, VirtualDisplayListener {
                     }
                     return true;
                 case ControlMessage.TYPE_UHID_CREATE:
-                    getUhidManager().open(msg.getId(), msg.getVendorId(), msg.getProductId(), msg.getText(), msg.getData());
+                    try {
+                        getUhidManager().open(msg.getId(), msg.getVendorId(), msg.getProductId(), msg.getText(), msg.getData());
+                    } catch (IOException e) {
+                        // LANADB: degrade gracefully on older devices without /dev/uhid access
+                        // when UHID is only used as a dummy keyboard to suppress the soft IME.
+                        if (hideSoftKeyboard) {
+                            Ln.w("Could not open /dev/uhid for hiding soft keyboard: " + e.getMessage());
+                        } else {
+                            throw e;
+                        }
+                    }
                     return true;
                 case ControlMessage.TYPE_UHID_INPUT:
                     getUhidManager().writeInput(msg.getId(), msg.getData());
@@ -728,7 +742,10 @@ public class Controller implements AsyncProcessor, VirtualDisplayListener {
 
         // On Android >= 7, also press the PASTE key if requested
         if (paste && Build.VERSION.SDK_INT >= AndroidVersions.API_24_ANDROID_7_0 && supportsInputEvents) {
-            pressReleaseKeycode(KeyEvent.KEYCODE_PASTE, Device.INJECT_MODE_ASYNC);
+            // LANADB: wait for the target window to finish consuming PASTE before
+            // subsequent control messages (e.g. KEYCODE_ENTER on Cmd/Ctrl+Enter)
+            // are injected, avoiding clipboard-paste vs Enter races.
+            pressReleaseKeycode(KeyEvent.KEYCODE_PASTE, Device.INJECT_MODE_WAIT_FOR_FINISH);
         }
 
         if (sequence != ControlMessage.SEQUENCE_INVALID) {

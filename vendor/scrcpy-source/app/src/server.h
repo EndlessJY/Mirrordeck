@@ -59,6 +59,8 @@ struct sc_server_params {
     int32_t audio_uid;
     // LANADB: start with audio capture paused until client sends SET_AUDIO_CAPTURE(true).
     bool audio_start_muted;
+    // LANADB: suppress soft keyboard via dummy UHID + temporary show_ime_with_hard_keyboard=0.
+    bool hide_soft_keyboard;
     bool show_touches;
     bool stay_awake;
     bool force_adb_forward;

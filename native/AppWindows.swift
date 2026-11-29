@@ -110,6 +110,7 @@ final class AppWindowStore: ObservableObject {
         environment["MIRRORDECK_SERIAL"] = serial
         environment["MIRRORDECK_APP_WINDOW"] = "1"
         environment["MIRRORDECK_ARROW_SWIPE"] = MirrorStore.arrowSwipe ? "1" : "0"
+        environment["MIRRORDECK_ENTER_NEWLINE"] = PhoneSettings.enterNewline ? "1" : "0"
         environment["MIRRORDECK_RECORDING"] = "0"
         environment["MIRRORDECK_GAMUT"] = "srgb"
         environment["MIRRORDECK_THEME"] = "classic"
@@ -373,14 +374,14 @@ final class AppWindowStore: ObservableObject {
                 }
                 self.launchWindow(for: app, on: device, transport: transport, options: options,
                                   tools: tools, executable: executable, existingDisplays: before,
-                                  appUID: sdk >= 33 ? uid : nil)
+                                  sdk: sdk, appUID: sdk >= 33 ? uid : nil)
             }
         }
     }
 
     private func launchWindow(for app: DeviceApp, on device: ADBDevice, transport: ADBTransport,
                               options: MirrorOptions, tools: URL, executable: URL,
-                              existingDisplays: Set<Int>, appUID: Int?) {
+                              existingDisplays: Set<Int>, sdk: Int, appUID: Int?) {
         let id = device.identity
         let key = key(device, app.package)
         let title = "\(app.label) · \(device.title)"
@@ -388,6 +389,11 @@ final class AppWindowStore: ObservableObject {
         let process = Process()
         process.executableURL = executable
         process.currentDirectoryURL = tools
+        let hideSoftKeyboard = PhoneSettings.hideSoftKeyboard
+        // On Android 12+, DISPLAY_IME_POLICY_HIDE suppresses the soft keyboard
+        // cleanly on this virtual display alone; older Android falls back to
+        // the dummy UHID keyboard used by the main mirror.
+        let imePolicy = (hideSoftKeyboard && sdk >= 31) ? "hide" : "local"
         var arguments = [
             "--serial=\(transport.endpoint)",
             "--window-title=\(title)",
@@ -395,9 +401,8 @@ final class AppWindowStore: ObservableObject {
             // as it does on the phone. Closing the window closes the app with
             // it: it never turns up on the phone's own screen (or its mirror).
             "--new-display",
-            // The keyboard shows inside this window, on the app's own display,
-            // not on the phone's screen.
-            "--display-ime-policy=local",
+            // Keep the keyboard off the phone's main screen (or hidden when requested).
+            "--display-ime-policy=\(imePolicy)",
             "--start-app=\(app.package)",
             "--max-fps=\(options.maxFPS)",
             "--video-bit-rate=\(options.videoBitrateMbps)M",
@@ -405,6 +410,7 @@ final class AppWindowStore: ObservableObject {
             "--video-codec=\(effectiveCodec)",
             "--prefer-text",
         ]
+        if hideSoftKeyboard && sdk < 31 { arguments.append("--hide-soft-keyboard") }
         if options.maxSize > 0 { arguments.append("--max-size=\(options.maxSize)") }
         if PhoneSettings.stayAwake { arguments.append("--screen-off-timeout=1800") }
         // Where this app's window was last left on this device.

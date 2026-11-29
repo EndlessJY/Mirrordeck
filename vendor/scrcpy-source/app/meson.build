@@ -22,6 +22,7 @@ src = [
     'src/frame_buffer.c',
     'src/hwdec.c',
     'src/icon.c',
+    'src/ime_area.c',
     'src/input_manager.c',
     'src/keyboard_sdk.c',
     'src/mouse_capture.c',

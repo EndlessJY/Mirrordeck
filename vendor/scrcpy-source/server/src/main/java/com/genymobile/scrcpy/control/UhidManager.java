@@ -28,6 +28,7 @@ public final class UhidManager {
     private static final int UHID_INPUT2 = 12;
 
     // Linux: include/uapi/linux/input.h
+    private static final short BUS_USB = 0x03;
     private static final short BUS_VIRTUAL = 0x06;
 
     private static final int SIZE_OF_UHID_EVENT = 4380; // sizeof(struct uhid_event)
@@ -202,7 +203,9 @@ public final class UhidManager {
 
         buf.position(4 + 256);
         buf.putShort((short) reportDesc.length);
-        buf.putShort(BUS_VIRTUAL);
+        // LANADB: use BUS_USB when a non-zero VID/PID is supplied so Android
+        // EventHub marks the virtual keyboard as EXTERNAL (IsExternal=true).
+        buf.putShort((vendorId != 0 || productId != 0) ? BUS_USB : BUS_VIRTUAL);
         buf.putInt(vendorId);
         buf.putInt(productId);
         buf.putInt(0); // version

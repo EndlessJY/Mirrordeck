@@ -367,6 +367,9 @@ struct scrcpy_options {
     int32_t audio_uid; // -1: every app
     // LANADB: connect audio stream but do not start device audio capture until unmuted.
     bool audio_start_muted;
+    // LANADB: register a dummy UHID keyboard and temporarily set
+    // show_ime_with_hard_keyboard=0 so Android suppresses the soft keyboard.
+    bool hide_soft_keyboard;
     const char *new_display; // [<width>x<height>][/<dpi>] parsed by the server
     const char *start_app;
     bool vd_destroy_content;

@@ -113,17 +113,37 @@ public final class CleanUp {
             }
         }
 
+        // LANADB: temporarily disable soft keyboard with hard keyboard on ROMs
+        // (e.g. Xiaomi HyperOS) where the default is 1, and restore on exit/crash.
+        int restoreShowImeWithHardKeyboard = -1;
+        if (options.getHideSoftKeyboard()) {
+            try {
+                String oldValue = Settings.getAndPutValue(Settings.TABLE_SECURE, "show_ime_with_hard_keyboard", "0");
+                try {
+                    int current = Integer.parseInt(oldValue);
+                    if (current != 0) {
+                        restoreShowImeWithHardKeyboard = current;
+                    }
+                } catch (NumberFormatException e) {
+                    // ignore
+                }
+            } catch (SettingsException e) {
+                Ln.e("Could not change \"show_ime_with_hard_keyboard\"", e);
+            }
+        }
+
         boolean powerOffScreen = options.getPowerOffScreenOnClose();
 
         try {
-            run(displayId, restoreStayOn, disableShowTouches, powerOffScreen, restoreScreenOffTimeout, restoreDisplayImePolicy);
+            run(displayId, restoreStayOn, disableShowTouches, powerOffScreen, restoreScreenOffTimeout, restoreDisplayImePolicy,
+                    restoreShowImeWithHardKeyboard);
         } catch (IOException e) {
             Ln.e("Clean up I/O exception", e);
         }
     }
 
     private void run(int displayId, int restoreStayOn, boolean disableShowTouches, boolean powerOffScreen, int restoreScreenOffTimeout,
-            int restoreDisplayImePolicy) throws IOException {
+            int restoreDisplayImePolicy, int restoreShowImeWithHardKeyboard) throws IOException {
         String[] cmd = {
                 "app_process",
                 "/",
@@ -134,6 +154,7 @@ public final class CleanUp {
                 String.valueOf(powerOffScreen),
                 String.valueOf(restoreScreenOffTimeout),
                 String.valueOf(restoreDisplayImePolicy),
+                String.valueOf(restoreShowImeWithHardKeyboard),
         };
 
         ProcessBuilder builder = new ProcessBuilder(cmd);
@@ -204,6 +225,7 @@ public final class CleanUp {
         boolean powerOffScreen = Boolean.parseBoolean(args[3]);
         int restoreScreenOffTimeout = Integer.parseInt(args[4]);
         int restoreDisplayImePolicy = Integer.parseInt(args[5]);
+        int restoreShowImeWithHardKeyboard = args.length > 6 ? Integer.parseInt(args[6]) : -1;
 
         // Dynamic option
         boolean restoreDisplayPower = false;
@@ -252,6 +274,16 @@ public final class CleanUp {
         if (restoreDisplayImePolicy != -1) {
             Ln.i("Restoring \"display IME policy\"");
             ServiceManager.getWindowManager().setDisplayImePolicy(displayId, restoreDisplayImePolicy);
+        }
+
+        // LANADB:
+        if (restoreShowImeWithHardKeyboard != -1) {
+            Ln.i("Restoring \"show_ime_with_hard_keyboard\"");
+            try {
+                Settings.putValue(Settings.TABLE_SECURE, "show_ime_with_hard_keyboard", String.valueOf(restoreShowImeWithHardKeyboard));
+            } catch (SettingsException e) {
+                Ln.e("Could not restore \"show_ime_with_hard_keyboard\"", e);
+            }
         }
 
         // Change the power of the main display when mirroring a virtual display

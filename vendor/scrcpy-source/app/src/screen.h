@@ -15,6 +15,7 @@
 #include "disconnect.h"
 #include "fps_counter.h"
 #include "frame_buffer.h"
+#include "ime_area.h"
 #include "input_manager.h"
 #include "mouse_capture.h"
 #include "options.h"
@@ -111,6 +112,11 @@ struct sc_screen {
         sc_tick time; // 0 means none
         struct sc_size size;
     } resize_tracker;
+
+    // LANADB: track last click anchor for IME candidate window placement
+    struct sc_ime_anchor ime_anchor;
+    bool ime_area_set;
+    SDL_Rect ime_area;
 };
 
 struct sc_screen_params {
@@ -210,6 +216,14 @@ sc_screen_handle_disconnection(struct sc_screen *screen);
 struct sc_point
 sc_screen_convert_window_to_frame_coords(struct sc_screen *screen,
                                         int32_t x, int32_t y);
+
+// LANADB: update SDL text input area (IME candidate window position)
+void
+sc_screen_update_text_input_area(struct sc_screen *screen);
+
+// LANADB: record a left-click in window coordinates to anchor IME candidates
+void
+sc_screen_record_ime_click(struct sc_screen *screen, float x, float y);
 
 static inline enum AVHWDeviceType
 sc_screen_get_hw_type(struct sc_screen *screen) {
