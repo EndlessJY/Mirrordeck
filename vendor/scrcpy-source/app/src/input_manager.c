@@ -1378,6 +1378,9 @@ sc_input_manager_process_mouse_button(struct sc_input_manager *im,
     if (down) {
         // Mark the button as pressed
         im->mouse_buttons_state |= button;
+        if (video && !mouse_relative_mode && event->button == SDL_BUTTON_LEFT) {
+            sc_screen_record_ime_click(im->screen, event->x, event->y);
+        }
     }
 
     bool change_vfinger = event->button == SDL_BUTTON_LEFT &&

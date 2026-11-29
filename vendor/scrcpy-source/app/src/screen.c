@@ -264,12 +264,77 @@ compute_content_rect(struct sc_size window_size, struct sc_size content_size,
     }
 }
 
+void
+sc_screen_update_text_input_area(struct sc_screen *screen) {
+    if (!screen || !screen->window || !screen->window_shown) {
+        return;
+    }
+
+    struct sc_size window_size = sc_sdl_get_window_size(screen->window);
+    struct sc_ime_frect content_rect = {
+        .x = screen->rect.x,
+        .y = screen->rect.y,
+        .w = screen->rect.w,
+        .h = screen->rect.h,
+    };
+    struct sc_ime_rect computed;
+    if (!sc_ime_compute_text_input_area(&screen->ime_anchor,
+                                        window_size.width,
+                                        window_size.height,
+                                        content_rect, &computed)) {
+        return;
+    }
+
+    SDL_Rect area = {
+        .x = computed.x,
+        .y = computed.y,
+        .w = computed.w,
+        .h = computed.h,
+    };
+    if (screen->ime_area_set
+            && screen->ime_area.x == area.x
+            && screen->ime_area.y == area.y
+            && screen->ime_area.w == area.w
+            && screen->ime_area.h == area.h) {
+        return;
+    }
+
+    if (!SDL_SetTextInputArea(screen->window, &area, 0)) {
+        LOGW("Could not set text input area: %s", SDL_GetError());
+        return;
+    }
+
+    screen->ime_area = area;
+    screen->ime_area_set = true;
+    LOGI("LANADB: text input area (%d, %d, %d, %d) has_click=%d",
+         area.x, area.y, area.w, area.h,
+         screen->ime_anchor.has_click ? 1 : 0);
+}
+
+void
+sc_screen_record_ime_click(struct sc_screen *screen, float x, float y) {
+    if (!screen || !screen->video) {
+        return;
+    }
+
+    struct sc_ime_frect content_rect = {
+        .x = screen->rect.x,
+        .y = screen->rect.y,
+        .w = screen->rect.w,
+        .h = screen->rect.h,
+    };
+    if (sc_ime_anchor_record_click(&screen->ime_anchor, x, y, content_rect)) {
+        sc_screen_update_text_input_area(screen);
+    }
+}
+
 static void
 sc_screen_update_content_rect(struct sc_screen *screen) {
     struct sc_size window_size = sc_sdl_get_window_size(screen->window);
     compute_content_rect(window_size, screen->content_size,
                          screen->is_icon_active, screen->render_fit,
                          &screen->rect);
+    sc_screen_update_text_input_area(screen);
 }
 
 // render the texture to the renderer
@@ -641,6 +706,10 @@ sc_screen_init(struct sc_screen *screen,
     screen->resize_tracker.time = 0;
     screen->resize_tracker.size.width = 0;
     screen->resize_tracker.size.height = 0;
+
+    screen->ime_anchor = (struct sc_ime_anchor) {0};
+    screen->ime_area_set = false;
+    screen->ime_area = (SDL_Rect) {0};
 
     bool ok = sc_mutex_init(&screen->mutex);
     if (!ok) {
