@@ -795,7 +795,11 @@ final class MirrorStore: ObservableObject {
                          "--max-fps=\(options.maxFPS)",
                          "--video-bit-rate=\(options.videoBitrateMbps)M",
                          "--audio-bit-rate=\(options.audioBitrateKbps)K",
-                         "--video-codec=\(options.videoCodec)"]
+                         "--video-codec=\(options.videoCodec)",
+                         // Live mirroring runs over reliable ADB/TCP, so periodic 10 s I-frames
+                         // are unnecessary and cause visible QP/subpixel text pumping on static
+                         // screens. Recordings use a separate process with the default interval.
+                         "--video-codec-options=i-frame-interval=3600"]
         if options.maxSize > 0 { arguments.append("--max-size=\(options.maxSize)") }
         // Start with audio capture paused so the phone keeps playing on its
         // own speaker until the user unmutes from the title bar.
