@@ -134,7 +134,10 @@ process_msg(struct sc_receiver *receiver, struct sc_device_msg *msg) {
             }
 
             if (!receiver->uhid_devices) {
-                LOGE("Received unexpected HID output message");
+                // LANADB: dummy UHID keyboard (used to suppress soft keyboard in
+                // SDK mode) does not attach a host uhid_devices handler; ignore
+                // LED output reports quietly.
+                LOGD("Ignoring HID output message (no host UHID keyboard handler)");
                 sc_device_msg_destroy(msg);
                 return;
             }

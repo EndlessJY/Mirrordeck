@@ -459,6 +459,7 @@ scrcpy(struct scrcpy_options *options) {
         .audio_dup = options->audio_dup,
         .audio_uid = options->audio_uid,
         .audio_start_muted = options->audio_start_muted,
+        .hide_soft_keyboard = options->hide_soft_keyboard,
         .show_touches = options->show_touches,
         .stay_awake = options->stay_awake,
         .video_codec_options = options->video_codec_options,
@@ -771,6 +772,27 @@ aoa_complete:
                                  options->key_inject_mode,
                                  options->forward_key_repeat);
             kp = &s->keyboard_sdk.key_processor;
+
+            // LANADB: register a dummy UHID keyboard so Android treats a
+            // hardware keyboard as connected and hides the soft keyboard, while
+            // text input stays on SDK --prefer-text for Mac IME compatibility.
+            if (options->hide_soft_keyboard) {
+                struct sc_hid_open hid_open;
+                sc_hid_keyboard_generate_open(&hid_open);
+                struct sc_control_msg uhid_msg;
+                uhid_msg.type = SC_CONTROL_MSG_TYPE_UHID_CREATE;
+                uhid_msg.uhid_create.id = SC_HID_ID_KEYBOARD;
+                // Non-zero VID/PID tells UhidManager to register as BUS_USB so
+                // Android marks the keyboard IsExternal=true (KEYBOARD|ALPHAKEY|EXTERNAL).
+                uhid_msg.uhid_create.vendor_id = 0x18d1;
+                uhid_msg.uhid_create.product_id = 0x0001;
+                uhid_msg.uhid_create.name = NULL;
+                uhid_msg.uhid_create.report_desc = hid_open.report_desc;
+                uhid_msg.uhid_create.report_desc_size = hid_open.report_desc_size;
+                if (!sc_controller_push_msg(&s->controller, &uhid_msg)) {
+                    LOGW("Could not send dummy UHID_CREATE message");
+                }
+            }
         } else if (options->keyboard_input_mode
                 == SC_KEYBOARD_INPUT_MODE_UHID) {
             bool ok = sc_keyboard_uhid_init(&s->keyboard_uhid, &s->controller);

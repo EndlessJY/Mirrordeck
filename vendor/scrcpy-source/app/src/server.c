@@ -309,6 +309,10 @@ execute_server(struct sc_server *server,
     if (params->audio_start_muted && params->audio) {
         ADD_PARAM("audio_start_muted=true");
     }
+    // LANADB: suppress phone soft keyboard during mirroring.
+    if (params->hide_soft_keyboard && params->control) {
+        ADD_PARAM("hide_soft_keyboard=true");
+    }
     if (params->max_size) {
         ADD_PARAM("max_size=%" PRIu16, params->max_size);
     }

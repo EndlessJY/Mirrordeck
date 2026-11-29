@@ -110,11 +110,21 @@ enum PhoneSettings {
     static let stayAwakeKey = "mirror.stayAwake"
     /// Turn the phone's screen off when its mirror is ended. Off by default.
     static let lockOnCloseKey = "mirror.lockOnClose"
+    /// Suppress the phone's on-screen soft keyboard while mirroring. On by default.
+    static let hideSoftKeyboardKey = "mirror.hideSoftKeyboard"
+    /// Plain Enter inserts a newline; Cmd/Ctrl+Enter sends or searches. On by default.
+    static let enterNewlineKey = "mirror.enterNewline"
     /// Do Not Disturb while recording, so notifications are not recorded.
     static let quietRecordingKey = "record.quietPhone"
 
     static var stayAwake: Bool { UserDefaults.standard.object(forKey: stayAwakeKey) as? Bool ?? true }
     static var lockOnClose: Bool { UserDefaults.standard.object(forKey: lockOnCloseKey) as? Bool ?? false }
+    static var hideSoftKeyboard: Bool {
+        UserDefaults.standard.object(forKey: hideSoftKeyboardKey) as? Bool ?? true
+    }
+    static var enterNewline: Bool {
+        UserDefaults.standard.object(forKey: enterNewlineKey) as? Bool ?? true
+    }
     static var quietRecording: Bool {
         UserDefaults.standard.object(forKey: quietRecordingKey) as? Bool ?? true
     }

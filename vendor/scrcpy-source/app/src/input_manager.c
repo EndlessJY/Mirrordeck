@@ -143,6 +143,9 @@ static inline void sc_lanadb_invalidate_input_cache(void) {
 #endif
 
 static bool lanadb_arrow_swipe_enabled(void);
+static bool lanadb_enter_newline_enabled(void);
+void sc_lanadb_flush_pending(void);
+bool sc_lanadb_send_enter(bool release_ctrl);
 
 // LANADB: clear recent-typing state when the user clicks or navigates away,
 // so the next Space re-checks whether the phone's keyboard is still up.
@@ -566,6 +569,30 @@ lanadb_tap_release(void *userdata, SDL_TimerID timer, Uint32 interval) {
     return 0;
 }
 
+// LANADB: inject a bare KEYCODE_ENTER (for Cmd+Enter / Ctrl+Enter send or
+// search). Called both from titlebar.m's AppKit keyMonitor (so macOS never
+// swallows Cmd+Return in performKeyEquivalent:) and as a fallback from SDL.
+bool
+sc_lanadb_send_enter(bool release_ctrl) {
+    struct sc_input_manager *im = lanadb_input_manager;
+    if (!im || !im->controller || !im->kp || im->camera
+            || im->screen->paused || im->disconnected) {
+        return false;
+    }
+    lanadb_invalidate_typing_context(im);
+    sc_lanadb_flush_pending();
+    if (release_ctrl) {
+        // Release any Ctrl modifier already forwarded to Android when the user
+        // pressed Ctrl before Enter, so apps see a clean bare KEYCODE_ENTER.
+        push_keycode(im, AKEYCODE_CTRL_LEFT, false, 0, "CTRL_LEFT");
+        push_keycode(im, AKEYCODE_CTRL_RIGHT, false, 0, "CTRL_RIGHT");
+    }
+    send_keycode(im, AKEYCODE_ENTER, SC_ACTION_DOWN, "ENTER");
+    send_keycode(im, AKEYCODE_ENTER, SC_ACTION_UP, "ENTER");
+    LOGI("LANADB: send enter (release_ctrl=%d)", release_ctrl ? 1 : 0);
+    return true;
+}
+
 // LANADB: a short tap in the middle of the screen (Space: pause / play in
 // short-video apps). Called from the title bar on the main thread.
 bool
@@ -591,6 +618,12 @@ sc_lanadb_tap_center(void) {
 static bool
 lanadb_arrow_swipe_enabled(void) {
     const char *value = getenv("MIRRORDECK_ARROW_SWIPE");
+    return value && !strcmp(value, "1");
+}
+
+static bool
+lanadb_enter_newline_enabled(void) {
+    const char *value = getenv("MIRRORDECK_ENTER_NEWLINE");
     return value && !strcmp(value, "1");
 }
 
@@ -704,6 +737,37 @@ sc_input_manager_process_key(struct sc_input_manager *im,
     if (im->ime_composing && !is_shortcut) {
         // The host input method owns this key (pinyin letters, Backspace,
         // Enter to commit...). The result arrives as a text event.
+        return;
+    }
+
+    // LANADB: Ctrl+Enter or Cmd+Enter (without Shift/Alt) flushes buffered
+    // typing text and injects a bare KEYCODE_ENTER for send / search.
+    // Intercepted before `is_shortcut` so Left Cmd+Enter is not swallowed.
+    bool is_enter = sdl_keycode == SDLK_RETURN || sdl_keycode == SDLK_KP_ENTER;
+    bool alt = mod & SDL_KMOD_ALT;
+    bool super = mod & SDL_KMOD_GUI;
+    if (is_enter && (ctrl || super) && !shift && !alt) {
+        if (down && !repeat) {
+            sc_lanadb_send_enter(ctrl);
+        }
+        return;
+    }
+
+    // LANADB: when "Enter for newline" is enabled, plain Return pastes "\n"
+    // via the text path so chat apps insert a newline instead of sending, and
+    // keeps typing context alive for Space-vs-pause disambiguation.
+    if (is_enter && !ctrl && !shift && !alt && !super
+            && lanadb_enter_newline_enabled()) {
+        if (control && im->kp && !paused && !disconnected && !im->camera) {
+            if (down && im->kp->ops->process_text) {
+                struct sc_text_event text_evt = {
+                    .text = "\n",
+                };
+                im->kp->ops->process_text(im->kp, &text_evt);
+                im->last_text_input_at = sc_tick_now();
+                LOGI("LANADB: enter newline");
+            }
+        }
         return;
     }
 

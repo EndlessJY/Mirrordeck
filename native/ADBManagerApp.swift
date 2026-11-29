@@ -1592,6 +1592,8 @@ struct MirrorSettingsView: View {
     @AppStorage(RecordingSettings.animatedFormatKey) private var animatedFormat = "webp"
     @AppStorage(PhoneSettings.stayAwakeKey) private var stayAwake = true
     @AppStorage(PhoneSettings.lockOnCloseKey) private var lockOnClose = false
+    @AppStorage(PhoneSettings.hideSoftKeyboardKey) private var hideSoftKeyboard = true
+    @AppStorage(PhoneSettings.enterNewlineKey) private var enterNewline = true
     @AppStorage(PhoneSettings.quietRecordingKey) private var quietRecording = true
     @AppStorage(MenuBarSettings.showKey) private var showMenuBar = true
     @AppStorage(UpdateChecker.autoKey) private var autoUpdateCheck = true
@@ -1700,12 +1702,16 @@ struct MirrorSettingsView: View {
                         .help("投屏期间手机屏幕不会自动熄灭；结束后恢复手机原来的熄屏时间")
                     Toggle("结束投屏后锁定手机", isOn: $lockOnClose)
                         .help("关闭投屏窗口时让手机熄屏锁定")
+                    Toggle("投屏时不弹出手机软键盘", isOn: $hideSoftKeyboard)
+                        .help("单应用窗口（Android 12+）强制隐藏软键盘；主投屏通过虚拟外接键盘隐藏（部分国产第三方输入法如百度、搜狗在主屏可能忽略系统外接键盘设置）")
+                    Toggle("回车换行，⌘/⌃+回车发送或搜索", isOn: $enterNewline)
+                        .help("单按回车换行，按 ⌘+回车 或 ⌃+回车 发送或搜索；微信需在手机微信「设置 › 通用」中开启「回车键发送消息」")
                 } header: {
                     Text("手机")
                 }
             }
             .formStyle(.grouped)
-            .frame(height: layout.pageHeight(452))
+            .frame(height: layout.pageHeight(520))
             .tabItem { Label("投屏", systemImage: "display") }
 
             // Screenshots, recordings and animations: where they go, how they are made.

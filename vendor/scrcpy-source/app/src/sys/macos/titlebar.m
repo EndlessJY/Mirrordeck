@@ -10,6 +10,7 @@ void sc_audio_player_set_muted(bool muted);
 bool sc_lanadb_set_audio_capture(bool enabled);
 bool sc_lanadb_set_display_power(bool on);
 bool sc_lanadb_press_key(int keycode);
+bool sc_lanadb_send_enter(bool release_ctrl);
 bool sc_lanadb_tap_center(void);
 bool sc_lanadb_content_size(int *width, int *height);
 // LANADB: on-demand recording of single-app windows.
@@ -603,6 +604,16 @@ enum {
             if (event.type == NSEventTypeKeyDown) { [strongSelf toggleHelp]; }
             return nil;
         }
+        // LANADB: intercept Cmd+Return and Ctrl+Return (main & numpad) at the
+        // AppKit layer before performKeyEquivalent: can swallow or beep on
+        // Cmd+Return, and work in both main mirror and single-app windows.
+        if ((event.keyCode == 36 || event.keyCode == 76)
+                && (held == NSEventModifierFlagCommand || held == NSEventModifierFlagControl)) {
+            if (event.type == NSEventTypeKeyDown && !event.isARepeat) {
+                sc_lanadb_send_enter(held == NSEventModifierFlagControl);
+            }
+            return nil;
+        }
         if (strongSelf.appWindow) {
             return event;
         }
@@ -643,16 +654,57 @@ enum {
     }];
 }
 
+// LANADB: detect whether an editable text field is currently focused on the
+// phone from `dumpsys input_method`. Works both when the soft keyboard is shown
+// (`mInputShown=true`) and when it is suppressed by a dummy UHID keyboard or
+// DISPLAY_IME_POLICY_HIDE (`mServedInputConnection` active & non-zero inputType).
+- (BOOL)isTypingInInputMethodDump:(NSString *)state {
+    if (!state.length) {
+        return NO;
+    }
+    if ([state containsString:@"mInputShown=true"]) {
+        return YES;
+    }
+    NSRange clientHeader = [state rangeOfString:@"Input method client state"
+                                        options:NSBackwardsSearch];
+    NSString *clientSection = clientHeader.location != NSNotFound
+        ? [state substringFromIndex:clientHeader.location]
+        : state;
+    BOOL hasActiveServedConnection = NO;
+    BOOL editorInputTypeIsZero = NO;
+    BOOL inEditorInfo = NO;
+    for (NSString *rawLine in [clientSection componentsSeparatedByCharactersInSet:
+                               NSCharacterSet.newlineCharacterSet]) {
+        NSString *line = [rawLine stringByTrimmingCharactersInSet:
+                          NSCharacterSet.whitespaceCharacterSet];
+        if ([line hasPrefix:@"mServedInputConnection="]) {
+            NSString *value = [line substringFromIndex:[@"mServedInputConnection=" length]];
+            if (value.length > 0 && ![value isEqualToString:@"null"]
+                    && ![value containsString:@"mDeactivateRequested=true"]) {
+                hasActiveServedConnection = YES;
+            }
+        } else if ([line hasPrefix:@"mCurrentEditorInfo:"]) {
+            inEditorInfo = YES;
+        } else if (inEditorInfo && [line hasPrefix:@"inputType="]) {
+            inEditorInfo = NO;
+            if ([line hasPrefix:@"inputType=0x0 "] || [line isEqualToString:@"inputType=0x0"]) {
+                editorInputTypeIsZero = YES;
+            }
+        }
+    }
+    return hasActiveServedConnection && !editorInputTypeIsZero;
+}
+
 // LANADB: Space with no modifier pauses / plays a short video (a tap in the
-// middle of the screen), unless the phone's keyboard is up: then it is a
-// space typed into the text field. Called from input_manager.c after SDL has
-// already let the Mac input method consume candidate-selection Space.
+// middle of the screen), unless an editable text field is focused on the phone:
+// then it is a space typed into the text field. Called from input_manager.c
+// after SDL has already let the Mac input method consume candidate-selection Space.
 - (BOOL)handleSpaceWithRepeat:(BOOL)repeat {
     if (self.cachedInputShownAt > 0
             && (CFAbsoluteTimeGetCurrent() - self.cachedInputShownAt) < 0.8
             && self.cachedInputShown) {
-        // Keyboard was just confirmed up: let scrcpy's text path handle this
-        // space synchronously so consecutive spaces stay ordered.
+        // Text input was just confirmed active: let scrcpy's text path handle
+        // this space synchronously so consecutive spaces stay ordered.
         return NO;
     }
     if (repeat) {
@@ -665,8 +717,8 @@ enum {
         LANADBTitlebarController *strongSelf = weakSelf;
         if (!strongSelf) { return; }
         NSString *state = [strongSelf runADB:@[@"dumpsys", @"input_method"] timeout:3];
-        BOOL typing = [state containsString:@"mInputShown=true"];
-        NSLog(@"LANADB: space → %@", typing ? @"typed space (keyboard up)" : @"tap");
+        BOOL typing = [strongSelf isTypingInInputMethodDump:state];
+        NSLog(@"LANADB: space → %@", typing ? @"typed space (text input active)" : @"tap");
         dispatch_async(dispatch_get_main_queue(), ^{
             LANADBTitlebarController *mainSelf = weakSelf;
             if (mainSelf) {
@@ -1285,6 +1337,13 @@ enum {
     if (swipe && !strcmp(swipe, "1")) {
         [rows addObject:@[@"↑ / ↓", @"上一条 / 下一条（上下滑动）"]];
         [rows addObject:@[@"空格", @"暂停 / 继续（点按屏幕中央）"]];
+    }
+    const char *enterNewline = getenv("MIRRORDECK_ENTER_NEWLINE");
+    if (enterNewline && !strcmp(enterNewline, "1")) {
+        [rows addObject:@[@"↵", @"换行"]];
+        [rows addObject:@[@"⌘↵ / ⌃↵", @"发送或搜索"]];
+    } else {
+        [rows addObject:@[@"⌘↵ / ⌃↵", @"发送或搜索"]];
     }
     [rows addObject:@[@"⌘B", @"返回"]];
     if (!self.appWindow) {

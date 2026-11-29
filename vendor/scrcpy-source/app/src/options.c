@@ -116,6 +116,7 @@ const struct scrcpy_options scrcpy_options_default = {
     .audio_dup = false,
     .audio_uid = -1,
     .audio_start_muted = false,
+    .hide_soft_keyboard = false,
     .new_display = NULL,
     .start_app = NULL,
     .angle = NULL,

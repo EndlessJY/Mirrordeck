@@ -36,6 +36,8 @@ public class Options {
     private int audioUid = -1;
     // LANADB: connect audio stream without starting AudioCapture until unmuted.
     private boolean audioStartMuted;
+    // LANADB: suppress soft keyboard via dummy UHID + temporary show_ime_with_hard_keyboard=0.
+    private boolean hideSoftKeyboard;
     private int videoBitRate = 8000000;
     private int audioBitRate = 128000;
     private float maxFps;
@@ -141,6 +143,11 @@ public class Options {
     // LANADB:
     public boolean getAudioStartMuted() {
         return audioStartMuted;
+    }
+
+    // LANADB:
+    public boolean getHideSoftKeyboard() {
+        return hideSoftKeyboard;
     }
 
     public int getVideoBitRate() {
@@ -407,6 +414,10 @@ public class Options {
                 // LANADB:
                 case "audio_start_muted":
                     options.audioStartMuted = Boolean.parseBoolean(value);
+                    break;
+                // LANADB:
+                case "hide_soft_keyboard":
+                    options.hideSoftKeyboard = Boolean.parseBoolean(value);
                     break;
                 case "max_size":
                     options.maxSize = Integer.parseInt(value);
