@@ -220,7 +220,7 @@ final class AppWindowStore: ObservableObject {
     func load(_ device: ADBDevice, reload: Bool = false) {
         let id = device.identity
         restoreCache(id)
-        guard !device.isApple, !loading.contains(id), reload || !refreshed.contains(id),
+        guard !device.isApple, !device.isHarmony, !loading.contains(id), reload || !refreshed.contains(id),
               let serial = MirrorStore.preferredTransports(for: device).first?.endpoint,
               let tools else { return }
         let preserveRunning = MirrorStore.shared.hasRunningSession(for: device)

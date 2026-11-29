@@ -3,12 +3,13 @@ set -euo pipefail
 cd "${0:A:h}"
 
 app="build/幕台.app"
+brew_prefix="${HOMEBREW_PREFIX:-$(command -v brew >/dev/null 2>&1 && brew --prefix || echo /opt/homebrew)}"
 # Python for the bundled scanner: PYTHON_BIN if set, else Python 3.13 (what
-# CI uses), else this Mac's Homebrew python3.
+# CI uses), else Homebrew / PATH python3.
 python="${PYTHON_BIN:-}"
 if [[ -z "$python" ]]; then
-  for candidate in /opt/homebrew/opt/python@3.13/bin/python3.13 /opt/homebrew/bin/python3; do
-    if [[ -x "$candidate" ]]; then python="$candidate"; break; fi
+  for candidate in "$brew_prefix/opt/python@3.13/bin/python3.13" "$brew_prefix/bin/python3" /opt/homebrew/opt/python@3.13/bin/python3.13 /opt/homebrew/bin/python3 "$(command -v python3 || true)"; do
+    if [[ -n "$candidate" && -x "$candidate" ]]; then python="$candidate"; break; fi
   done
 fi
 [[ -n "$python" && -x "$python" ]] || {
@@ -29,26 +30,38 @@ actual_sha="$(/usr/bin/shasum -a 256 "$archive" | /usr/bin/awk '{print $1}')"
 [[ "$actual_sha" == "$expected_sha" ]] || { echo "scrcpy 发行包校验失败" >&2; exit 1; }
 
 export MACOSX_DEPLOYMENT_TARGET=15.0
+meson_bin="${MESON_BIN:-$(command -v meson || echo "$brew_prefix/bin/meson")}"
+ninja_bin="${NINJA_BIN:-$(command -v ninja || echo "$brew_prefix/bin/ninja")}"
 if [[ ! -d build/custom-scrcpy ]]; then
-  /opt/homebrew/bin/meson setup build/custom-scrcpy vendor/scrcpy-source \
+  "$meson_bin" setup build/custom-scrcpy vendor/scrcpy-source \
     --buildtype=release -Dcompile_server=false -Dportable=true -Dstatic=false
 fi
-/opt/homebrew/bin/ninja -C build/custom-scrcpy
+"$ninja_bin" -C build/custom-scrcpy
 
 # The device-side server is built from our source too (single-app windows
 # capture only their app's sound), with the newest Android SDK at hand.
-sdk="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-$HOME/Library/Android/sdk}}"
-platform=$(/bin/ls "$sdk/platforms" 2>/dev/null | /usr/bin/sed -n 's/^android-\([0-9]*\)$/\1/p' | /usr/bin/sort -n | /usr/bin/tail -1)
-build_tools=$(/bin/ls "$sdk/build-tools" 2>/dev/null | /usr/bin/sort -V | /usr/bin/tail -1)
+sdk="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-}}"
+if [[ -z "$sdk" ]]; then
+  for candidate in "$HOME/Library/Android/sdk" "$brew_prefix/share/android-commandlinetools" /opt/homebrew/share/android-commandlinetools; do
+    if [[ -d "$candidate/platforms" && -d "$candidate/build-tools" ]]; then sdk="$candidate"; break; fi
+  done
+fi
+platform=$([[ -n "$sdk" && -d "$sdk/platforms" ]] && /bin/ls "$sdk/platforms" 2>/dev/null | /usr/bin/sed -n 's/^android-\([0-9]*\)$/\1/p' | /usr/bin/sort -n | /usr/bin/tail -1 || true)
+build_tools=$([[ -n "$sdk" && -d "$sdk/build-tools" ]] && /bin/ls "$sdk/build-tools" 2>/dev/null | /usr/bin/sort -V | /usr/bin/tail -1 || true)
 [[ -n "$platform" && -n "$build_tools" ]] || { echo "缺少 Android SDK（platforms 与 build-tools），无法构建设备端组件" >&2; exit 1; }
 mkdir -p build/scrcpy-server
 ANDROID_HOME="$sdk" ANDROID_PLATFORM="$platform" ANDROID_BUILD_TOOLS="$build_tools" \
   BUILD_DIR="$PWD/build/scrcpy-server" vendor/scrcpy-source/server/build_without_gradle.sh > build/scrcpy-server.log 2>&1 || {
   /usr/bin/tail -20 build/scrcpy-server.log >&2; echo "设备端组件构建失败" >&2; exit 1; }
 
-if [[ ! -x build/venv/bin/pyinstaller ]]; then
+if [[ ! -x build/venv/bin/python ]]; then
   "$python" -m venv build/venv
-  build/venv/bin/python -m pip install --disable-pip-version-check 'pyinstaller==6.22.3'
+fi
+pyinstaller_version='6.22.3'
+pyinstaller_library="pyinstaller==$pyinstaller_version"
+if [[ ! -x build/venv/bin/pyinstaller ]] || \
+  ! build/venv/bin/python -m pip show pyinstaller 2>/dev/null | /usr/bin/grep -q "^Version: ${pyinstaller_version}\$"; then
+  build/venv/bin/python -m pip install --disable-pip-version-check "$pyinstaller_library"
 fi
 # iPhone / iPad over USB (device info, trust prompt, system log).
 ios_library='pymobiledevice3==11.50.3'
@@ -64,11 +77,15 @@ if [[ -d "$app" ]]; then
 fi
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
 # libwebp (animated WebP export) is linked statically from Homebrew's webp.
-webp=/opt/homebrew/opt/webp
-[[ -f "$webp/lib/libwebpmux.a" ]] || { echo "缺少 libwebp 静态库：brew install webp" >&2; exit 1; }
+webp=""
+for candidate in "$brew_prefix/opt/webp" /opt/homebrew/opt/webp /usr/local/opt/webp; do
+  if [[ -f "$candidate/lib/libwebpmux.a" ]]; then webp="$candidate"; break; fi
+done
+[[ -n "$webp" && -f "$webp/lib/libwebpmux.a" ]] || { echo "缺少 libwebp 静态库：brew install webp" >&2; exit 1; }
 /usr/bin/swiftc -O -parse-as-library -swift-version 5 \
   -target arm64-apple-macos15.0 \
-  -framework SwiftUI -framework AppKit -framework Network \
+  -framework SwiftUI -framework AppKit -framework Network -framework CryptoKit \
+  -framework AVFoundation -framework CoreMedia -framework CoreImage -framework IOKit -framework QuartzCore \
   -import-objc-header native/WebPBridge.h -I "$webp/include" \
   -Xlinker "$webp/lib/libwebpmux.a" -Xlinker "$webp/lib/libwebp.a" \
   -Xlinker "$webp/lib/libsharpyuv.a" \
@@ -76,8 +93,8 @@ webp=/opt/homebrew/opt/webp
   native/ADBManagerApp.swift native/Theme.swift native/MirrorStore.swift native/DeviceActions.swift \
   native/GIFConverter.swift native/WebPConverter.swift \
   native/AppWindows.swift native/AppPicker.swift native/DeviceLogs.swift \
-  native/IOSDevices.swift native/IOSMirror.swift \
-  native/DevicePrefs.swift native/CaptureHistory.swift native/UpdateChecker.swift native/MenuBar.swift native/LiveStats.swift
+  native/IOSDevices.swift native/IOSMirror.swift native/IOSSourcePicker.swift native/HarmonyDevices.swift \
+  native/DevicePrefs.swift native/UpdateChecker.swift native/MenuBar.swift native/LiveStats.swift
 /bin/cp native/Info.plist "$app/Contents/Info.plist"
 # Reads app icons on the device for the app picker (run, then deleted there).
 /bin/cp android/icons/mirrordeck-icons.dex "$app/Contents/Resources/mirrordeck-icons.dex"
@@ -95,6 +112,14 @@ mkdir -p "$app/Contents/Resources/Tools"
 /usr/bin/tar -xf "$archive" -C "$app/Contents/Resources/Tools" --strip-components=1
 /bin/rm "$app/Contents/Resources/Tools/scrcpy"
 /bin/cp build/scrcpy-server/scrcpy-server "$app/Contents/Resources/Tools/scrcpy-server"
+if [[ -n "${HDC_BIN:-}" ]]; then
+  [[ -x "$HDC_BIN" ]] || { echo "HDC_BIN 不可执行：$HDC_BIN" >&2; exit 1; }
+  /bin/cp "$HDC_BIN" "$app/Contents/Resources/Tools/hdc"
+  /bin/chmod 755 "$app/Contents/Resources/Tools/hdc"
+  if [[ -f "${HDC_BIN:h}/libusb_shared.dylib" ]]; then
+    /bin/cp "${HDC_BIN:h}/libusb_shared.dylib" "$app/Contents/Resources/Tools/libusb_shared.dylib"
+  fi
+fi
 mirror="$app/Contents/Helpers/MirrordeckMirror.app"
 /bin/mkdir -p "$mirror/Contents/MacOS"
 /bin/cp native/MirrorInfo.plist "$mirror/Contents/Info.plist"
@@ -103,7 +128,8 @@ if [[ -n "${BUILD_NUMBER:-}" ]]; then
   /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString $version" "$mirror/Contents/Info.plist"
 fi
 /bin/cp build/custom-scrcpy/app/scrcpy "$mirror/Contents/MacOS/scrcpy"
-/opt/homebrew/bin/dylibbundler -od -b -x "$mirror/Contents/MacOS/scrcpy" \
+dylibbundler_bin="${DYLIBBUNDLER_BIN:-$(command -v dylibbundler || echo "$brew_prefix/bin/dylibbundler")}"
+"$dylibbundler_bin" -od -b -x "$mirror/Contents/MacOS/scrcpy" \
   -d "$mirror/Contents/MacOS/lib" -p @executable_path/lib \
   > build/dylibbundler.log 2>&1
 count="$(/usr/bin/otool -l "$mirror/Contents/MacOS/scrcpy" | \
@@ -137,6 +163,10 @@ for plist in "$app/Contents/Info.plist" "$mirror/Contents/Info.plist"; do
   /usr/libexec/PlistBuddy -c "Add :LSMinimumSystemVersion string $minimum" "$plist"
 done
 echo "最低支持系统：macOS $minimum"
+# Ensure no Python bytecode caches remain inside the sealed app bundle before signing.
+/usr/bin/find "$app" \( -type d -name '__pycache__' -o -type f \( -name '*.pyc' -o -name '*.pyo' \) \) -exec /bin/rm -rf {} + 2>/dev/null || true
+pyc_count="$(/usr/bin/find "$app" -type f \( -name '*.pyc' -o -name '*.pyo' \) | /usr/bin/wc -l | /usr/bin/tr -d ' ')"
+[[ "$pyc_count" == "0" ]] || { echo "构建产物中残留 ${pyc_count} 个 .pyc/.pyo 文件" >&2; exit 1; }
 /usr/bin/codesign --force --deep --sign - "$app"
 /usr/bin/codesign --verify --deep --strict "$app"
-echo "已构建 $PWD/$app"
+echo "已构建 $PWD/$app (pyc_count=$pyc_count)"

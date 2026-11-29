@@ -60,6 +60,23 @@ extension MirrorOptions {
 enum WindowPlaces {
     private static let key = "window.places"
 
+    static func launchScreen() -> NSScreen? {
+        let main = NSApp.orderedWindows.first {
+            $0.isVisible && !$0.isMiniaturized && $0.identifier?.rawValue.hasPrefix("main") == true
+        }
+        if let screen = main?.screen { return screen }
+        let pointer = NSEvent.mouseLocation
+        return NSScreen.screens.first { NSMouseInRect(pointer, $0.frame, false) }
+            ?? NSScreen.main
+            ?? NSScreen.screens.first
+    }
+
+    /// SDL positions use the top-left of the primary display as the origin.
+    static func screenPoint(_ screen: NSScreen?) -> String? {
+        guard let screen, let primary = NSScreen.screens.first else { return nil }
+        return "\(Int(screen.frame.midX)),\(Int(primary.frame.maxY - screen.frame.midY))"
+    }
+
     static func save(_ id: String, x: Int, y: Int, width: Int, height: Int) {
         guard width >= 200, height >= 200 else { return }
         var all = UserDefaults.standard.dictionary(forKey: key) as? [String: [Int]] ?? [:]

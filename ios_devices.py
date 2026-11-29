@@ -133,6 +133,25 @@ async def _scan() -> tuple[list[dict], list[dict]]:
     return devices, issues
 
 
+async def _screen_size(udid: str) -> tuple[str, list[int]]:
+    client = await _lockdown(udid, autopair=False)
+    try:
+        panel = await asyncio.wait_for(
+            _value(client.get_value(domain="com.apple.mobile.iTunes")), timeout=4.0)
+        width, height = panel["ScreenWidth"], panel["ScreenHeight"]
+        if not all(isinstance(n, int) and n > 0 for n in (width, height)):
+            raise ValueError("无法读取 iOS 屏幕分辨率")
+        return udid, sorted((width, height))
+    finally:
+        await _close(client)
+
+
+def screen_sizes(udids: list[str]) -> dict[str, list[int]]:
+    async def read():
+        return dict(await asyncio.gather(*(_screen_size(uid) for uid in set(udids))))
+    return _run(read())
+
+
 def scan() -> tuple[list[dict], list[dict]]:
     """Connected, trusted Apple devices and the ones waiting for trust."""
     if sys.platform != "darwin" or not _available():

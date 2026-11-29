@@ -246,7 +246,6 @@ final class MirrorStore: ObservableObject {
                                          fallback: fallback, title: appWindowTitles[id],
                                          frameOnly: appWindowTitles[id] != nil) { [weak self] url, error in
                 if let url {
-                    CaptureHistory.shared.add(url)
                     self?.messages[id] = nil
                     self?.errors[id] = nil
                     // The mirror shows a thumbnail (click reveals the file); Finder
@@ -638,7 +637,6 @@ final class MirrorStore: ObservableObject {
             return
         }
         errors[id] = nil
-        CaptureHistory.shared.add(destination)
         let reveal = revealAutomatically
         let copied = copyAutomatically && Self.copyToClipboard(destination)
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in

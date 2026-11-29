@@ -15,6 +15,7 @@ import time
 from pathlib import Path
 from typing import Callable
 
+import harmony_devices
 import ios_devices
 
 
@@ -1126,15 +1127,20 @@ class AdbLan:
                     "reason": reason,
                     "detail": outcome[:220],
                 })
-            # iPhone / iPad over USB (usbmuxd on this Mac; no network traffic).
-            self.progress("读取通过 USB 连接的苹果设备")
+            # iPhone / iPad over USB (usbmuxd) and HarmonyOS over HDC.
+            self.progress("读取通过 USB 连接的苹果与鸿蒙设备")
             apple_devices, apple_issues = ios_devices.scan()
+            harmony_list, harmony_issues = harmony_devices.scan(
+                usb_check=usb_check,
+                fresh_server=fresh_server,
+            )
             usb_issues.extend(apple_issues)
+            usb_issues.extend(harmony_issues)
             return {
                 # A stable order keeps rows from jumping when a transport changes.
                 "devices": sorted(devices.values(), key=lambda d: (
                     d["emulator"], d["model"].lower(), d["identity"]
-                )) + apple_devices,
+                )) + harmony_list + apple_devices,
                 "failed": failed,
                 "usb_issues": usb_issues,
                 "pairing": pairing,
@@ -1187,6 +1193,7 @@ class AdbLan:
                 self.save_usb_wireless(verified)
             if self.devices().get(endpoint, {}).get("state") != "device":
                 self.command("disconnect", endpoint, timeout=3)
+            harmony_devices.forget(endpoint)
             return {"ok": True, "message": "已忽略 " + endpoint}
 
     def pair(self, endpoint: str, code: str) -> dict:

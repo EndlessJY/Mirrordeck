@@ -36,8 +36,10 @@ struct LogEntry: Identifiable {
             message = ""
         }
         let crash = (tag == "AndroidRuntime" && (level == "E" || level == "F")) ||
-            (tag == "DEBUG" && level == "F") || tag == "libc" && level == "F" ||
-            (tag == "ActivityManager" && message.hasPrefix("ANR in"))
+            (tag == "DEBUG" && level == "F") || (tag == "libc" && level == "F") ||
+            (tag == "ActivityManager" && message.hasPrefix("ANR in")) ||
+            ((level == "E" || level == "F") && (tag.contains("Faultlogger") || tag.contains("Crash")
+                || message.contains("CPPCRASH") || message.contains("JSCRASH") || message.contains("APPFREEZE")))
         return LogEntry(id: id, time: "\(fields[0]) \(fields[1])", pid: pid, tid: tid,
                         level: level, tag: tag, message: message, crash: crash)
     }
@@ -131,6 +133,7 @@ final class DeviceLogStore: ObservableObject {
     private var process: Process?
     private var nextID = 0
     private var buffer = ""
+    private static let maxBufferedLineBytes = 256 * 1024
     private var pending: [LogEntry] = []
     private let queue = DispatchQueue(label: "mirrordeck.logs")
     private let filterQueue = DispatchQueue(label: "mirrordeck.logs.filter", qos: .userInitiated)
@@ -145,6 +148,10 @@ final class DeviceLogStore: ObservableObject {
         // An iPhone logs some 16,000 lines a second, mostly debug: start at
         // Info so the window keeps more than a few seconds that matter.
         if device.isApple { minimum = .info }
+    }
+
+    deinit {
+        stop()
     }
 
     func updateDevice(_ updated: ADBDevice) {
@@ -211,6 +218,17 @@ final class DeviceLogStore: ObservableObject {
                 return
             }
             process = worker
+        } else if device.isHarmony {
+            guard let hdc = HDCTool.executableURL(),
+                  let serial = MirrorStore.preferredTransports(for: device).first?.endpoint else {
+                stopReason = "未找到鸿蒙 HDC 工具或设备未连接。"
+                return
+            }
+            self.serial = serial
+            process = Process()
+            process.executableURL = hdc
+            process.arguments = ["-t", serial, "shell", "hilog"]
+            process.environment = HDCTool.environment(for: hdc)
         } else {
             guard let adb, let serial = MirrorStore.preferredTransports(for: device).first?.endpoint else {
                 stopReason = "设备未连接。"
@@ -290,12 +308,21 @@ final class DeviceLogStore: ObservableObject {
 
     private func consume(_ data: Data) {
         buffer += String(decoding: data, as: UTF8.self)
-        guard let lastBreak = buffer.lastIndex(of: "\n") else { return }
+        guard let lastBreak = buffer.lastIndex(of: "\n") else {
+            if buffer.utf8.count > Self.maxBufferedLineBytes {
+                buffer = String(buffer.suffix(4096))
+            }
+            return
+        }
         let complete = buffer[..<lastBreak]
         buffer = String(buffer[buffer.index(after: lastBreak)...])
+        if buffer.utf8.count > Self.maxBufferedLineBytes {
+            buffer = String(buffer.suffix(4096))
+        }
         for line in complete.split(separator: "\n", omittingEmptySubsequences: true) {
             let trimmed = line.hasSuffix("\r") ? line.dropLast() : line
-            if let entry = LogEntry.parse(trimmed, id: nextID) {
+            let capped = trimmed.utf8.count > Self.maxBufferedLineBytes ? trimmed.prefix(Self.maxBufferedLineBytes) : trimmed
+            if let entry = LogEntry.parse(capped, id: nextID) {
                 nextID += 1
                 pending.append(entry)
             }
@@ -501,7 +528,7 @@ struct DeviceLogView: View {
         .frame(minWidth: 600, minHeight: 360)
         .onAppear {
             store.start()
-            if !store.device.isApple { apps.load(store.device) }
+            if !store.device.isApple && !store.device.isHarmony { apps.load(store.device) }
         }
         .onDisappear { store.stop() }
     }
@@ -524,7 +551,7 @@ struct DeviceLogView: View {
             }
             .labelsHidden()
             .fixedSize()
-            if !store.device.isApple {
+            if !store.device.isApple && !store.device.isHarmony {
                 appPickerControl
             }
             Toggle("只看崩溃", isOn: $store.crashesOnly)
@@ -703,6 +730,17 @@ enum DeviceLogWindows {
         }
         windows[device.identity] = WindowEntry(window: window, store: store, observer: observer)
         window.makeKeyAndOrderFront(nil)
+    }
+
+    static func closeAll() {
+        let entries = Array(windows.values)
+        windows.removeAll()
+        for entry in entries {
+            NotificationCenter.default.removeObserver(entry.observer)
+            entry.store.stop()
+            entry.window.contentViewController = nil
+            entry.window.close()
+        }
     }
 }
 

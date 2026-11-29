@@ -27,10 +27,13 @@ class AdbTestCase(unittest.TestCase):
             replacement = patch.object(adb_lan, name, value)
             replacement.start()
             self.addCleanup(replacement.stop)
-        # Never reach a real iPhone through this Mac's usbmuxd in tests.
+        # Never reach a real iPhone or HarmonyOS phone in unit tests.
         apple = patch.object(adb_lan.ios_devices, "scan", return_value=([], []))
         apple.start()
         self.addCleanup(apple.stop)
+        harmony = patch.object(adb_lan.harmony_devices, "scan", return_value=([], []))
+        harmony.start()
+        self.addCleanup(harmony.stop)
 
 
 class ParserTests(unittest.TestCase):

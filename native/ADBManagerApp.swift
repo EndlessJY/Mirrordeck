@@ -21,12 +21,13 @@ struct ADBDevice: Codable, Identifiable {
     let emulator: Bool
     var transports: [ADBTransport]
     var wireless: Bool
-    /// "ios" for an iPhone / iPad over USB; nil (Android) otherwise.
+    /// "ios" for an iPhone / iPad over USB, "harmony" for HarmonyOS over HDC; nil (Android) otherwise.
     let platform: String?
     let deviceClass: String?
 
     var id: String { identity }
     var isApple: Bool { platform == "ios" }
+    var isHarmony: Bool { platform == "harmony" }
     var connected: Bool { transports.contains { $0.state == "已连接" } }
     /// Prefers the retail name ("Xiaomi Civi 4 Pro") over the model code.
     var title: String {
@@ -53,6 +54,7 @@ struct ADBDevice: Codable, Identifiable {
     }
     var symbol: String {
         if isApple { return deviceClass == "iPad" ? "ipad" : "iphone" }
+        if isHarmony { return deviceClass == "tablet" ? "ipad" : "smartphone" }
         return emulator ? "macwindow" : tv == true ? "tv" : "smartphone"
     }
 }
@@ -283,6 +285,7 @@ final class DiscoveryMonitor: NSObject, NetServiceBrowserDelegate {
     private let networkQueue = DispatchQueue(label: "uk.agpt.mirrordeck.network")
     private var tracker: Process?
     private let appleMonitor = AppleDeviceMonitor()
+    private let harmonyMonitor = HarmonyUSBMonitor()
     private var stopped = false
     private var lastPathSignature: String?
     private static let instances = NSHashTable<DiscoveryMonitor>.weakObjects()
@@ -315,9 +318,11 @@ final class DiscoveryMonitor: NSObject, NetServiceBrowserDelegate {
         }
         networkMonitor.start(queue: networkQueue)
         startADBTracker()
-        // iPhones / iPads plugged in or out count as a device change.
+        // iPhones / iPads and HarmonyOS devices plugged in or out count as a device change.
         appleMonitor.onChange = { [weak self] in self?.onADBChange?() }
         appleMonitor.start()
+        harmonyMonitor.onChange = { [weak self] in self?.onADBChange?() }
+        harmonyMonitor.start()
     }
 
     private static func signature(of path: NWPath) -> String {
@@ -372,6 +377,7 @@ final class DiscoveryMonitor: NSObject, NetServiceBrowserDelegate {
     func stop() {
         stopped = true
         appleMonitor.stop()
+        harmonyMonitor.stop()
         browsers.forEach { $0.stop() }
         browsers.removeAll()
         networkMonitor.cancel()
@@ -441,6 +447,7 @@ final class DeviceStore: ObservableObject {
         let ids = Set(connected.map(\.identity))
         defer { connectedBefore = ids }
         for device in connected where !connectedBefore.contains(device.identity)
+            && !device.isHarmony
             && DevicePrefsStore.shared.prefs(for: device.identity).autoMirror {
             let live = device.isApple ? IOSMirrorStore.shared.open.contains(device.id) :
                 MirrorStore.shared.sessions[device.id] != nil
@@ -1236,9 +1243,13 @@ struct DeviceDetail: View {
 
     private var actionBar: some View {
         HStack(spacing: 8) {
-            mirrorControl
+            if !device.isHarmony {
+                mirrorControl
+            }
             tools
-            deviceOptionsMenu
+            if !device.isHarmony {
+                deviceOptionsMenu
+            }
             Spacer(minLength: 0)
         }
         .controlSize(.regular)
@@ -1247,8 +1258,8 @@ struct DeviceDetail: View {
     /// Secondary tools beside the main mirror action.
     private var tools: some View {
         HStack(spacing: 8) {
-            // iOS has no way to show one app on its own screen.
-            if !device.isApple {
+            // Only Android supports virtual-display single-app windows.
+            if !device.isApple && !device.isHarmony {
                 Button {
                     appWindows.errors[device.id] = nil
                     pickingApp = true
@@ -1422,8 +1433,9 @@ struct DeviceDetail: View {
             }
         }
         if !device.isApple, !sections.isEmpty, info.value("序列号", for: device.id) != device.identity {
+            let label = device.isHarmony ? "HDC 标识" : "ADB 标识"
             sections.append(DeviceInfoSection(title: "识别",
-                                              items: [.init(label: "ADB 标识", value: device.identity)]))
+                                              items: [.init(label: label, value: device.identity)]))
         }
         return sections
     }
@@ -1956,7 +1968,6 @@ struct ContentView: View {
     @Environment(\.openSettings) private var openSettings
     @ObservedObject private var store = DeviceStore.shared
     @ObservedObject private var updates = UpdateChecker.shared
-    @State private var showingHistory = false
     @ObservedObject private var theme = ThemeStore.shared
     @State private var activeSheet: ActionRequest?
 
@@ -2022,22 +2033,12 @@ struct ContentView: View {
             .ignoresSafeArea()
             .background(TitleBarTrailingButtons().frame(width: 0, height: 0))
             .background(TitleBarLeadingButtons().frame(width: 0, height: 0))
-            .onReceive(NotificationCenter.default.publisher(for: .toggleCaptureHistory)) { _ in
-                showingHistory.toggle()
-            }
-            .onReceive(NotificationCenter.default.publisher(for: .showCaptureHistory)) { _ in
-                showingHistory = true
-            }
             .tint(Theme.accent)
             .frame(minWidth: 720, minHeight: 500)
             .reportsMainWindowSize()
             // No toolbar band (and no line under it) across the top of the
             // main area.
             .hiddenToolbarBackground()
-        // Inside the main window, on the same glass as the other panels.
-        .sheet(isPresented: $showingHistory) {
-            CaptureHistoryView().glassPanel()
-        }
         .sheet(item: $activeSheet) { request in
             ActionSheetView(mode: request.mode, suggestedEndpoint: request.endpoint)
                 .glassPanel()

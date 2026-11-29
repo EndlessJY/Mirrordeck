@@ -4,6 +4,7 @@ import json
 import os
 import sys
 
+import harmony_devices
 import ios_devices
 from adb_lan import AdbLan, parse_interfaces, run_command
 
@@ -19,10 +20,17 @@ def main():
     payload = json.load(sys.stdin)
     if not isinstance(payload, dict):
         raise ValueError("请求格式错误")
-    # iPhone / iPad actions do not use adb, which may not be installed.
+    # iPhone / iPad and HarmonyOS actions do not use adb.
     if action == "info" and payload.get("platform") == "ios":
         emit({"info": {"sections": ios_devices.info(str(payload.get("serial", "")).strip()),
                        "scope": "all"}})
+        return
+    if action == "info" and payload.get("platform") == "harmony":
+        emit({"info": {"sections": harmony_devices.info(str(payload.get("serial", "")).strip()),
+                       "scope": "all"}})
+        return
+    if action == "ios_screen_sizes":
+        emit({"sizes": ios_devices.screen_sizes(payload["serials"].split())})
         return
     if action == "ios_syslog":
         # Streams until the app stops this process (the log window closed).

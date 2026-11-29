@@ -3,13 +3,12 @@ import AppKit
 import SwiftUI
 
 /// The menu bar icon: each connected device with mirror, screenshot and log,
-/// recent captures, arranging windows, and the main window — without opening
+/// arranging windows, and the main window — without opening
 /// the main window first.
 struct MenuBarContent: View {
     @ObservedObject private var store = DeviceStore.shared
     @ObservedObject private var mirror = MirrorStore.shared
     @ObservedObject private var iosMirror = IOSMirrorStore.shared
-    @ObservedObject private var history = CaptureHistory.shared
     @ObservedObject private var prefs = DevicePrefsStore.shared
     @ObservedObject private var updates = UpdateChecker.shared
     @Environment(\.openWindow) private var openWindow
@@ -30,18 +29,6 @@ struct MenuBarContent: View {
             }
         }
         Divider()
-        if !history.items.isEmpty {
-            Menu("最近捕获") {
-                ForEach(history.items.prefix(8), id: \.self) { url in
-                    Button(url.deletingPathExtension().lastPathComponent) { CaptureHistory.reveal(url) }
-                }
-                Divider()
-                Button("全部捕获…") {
-                    showMainWindow()
-                    NotificationCenter.default.post(name: .showCaptureHistory, object: nil)
-                }
-            }
-        }
         Button("并排排列投屏窗口") { mirror.arrangeAllWindows() }
             .disabled(mirror.windowCount < 1)
         Divider()
@@ -60,28 +47,33 @@ struct MenuBarContent: View {
 
     @ViewBuilder
     private func deviceMenu(_ device: ADBDevice) -> some View {
-        if isLive(device) {
-            Button("结束投屏") {
-                device.isApple ? iosMirror.stop(deviceID: device.id) : mirror.stop(deviceID: device.id)
+        if !device.isHarmony {
+            if isLive(device) {
+                Button("结束投屏") {
+                    device.isApple ? iosMirror.stop(deviceID: device.id) : mirror.stop(deviceID: device.id)
+                }
+            } else {
+                Button("开始投屏") { MenuBarActions.mirror(device) }
             }
-        } else {
-            Button("开始投屏") { MenuBarActions.mirror(device) }
-        }
-        if !device.isApple {
-            Button("截图") { MenuBarActions.screenshot(device) }
+            if !device.isApple {
+                Button("截图") { MenuBarActions.screenshot(device) }
+            }
         }
         Button("日志") {
             NSApp.activate()
             DeviceLogWindows.show(device)
         }
-        Divider()
-        Toggle("连接后自动投屏", isOn: Binding(
-            get: { prefs.prefs(for: device.identity).autoMirror },
-            set: { value in prefs.update(device.identity) { $0.autoMirror = value } }))
+        if !device.isHarmony {
+            Divider()
+            Toggle("连接后自动投屏", isOn: Binding(
+                get: { prefs.prefs(for: device.identity).autoMirror },
+                set: { value in prefs.update(device.identity) { $0.autoMirror = value } }))
+        }
     }
 
     private func isLive(_ device: ADBDevice) -> Bool {
-        device.isApple ? iosMirror.open.contains(device.id) : mirror.sessions[device.id] != nil
+        if device.isHarmony { return false }
+        return device.isApple ? iosMirror.open.contains(device.id) : mirror.sessions[device.id] != nil
     }
 
     private func showMainWindow() {
@@ -94,13 +86,9 @@ struct MenuBarContent: View {
     }
 }
 
-extension Notification.Name {
-    static let showCaptureHistory = Notification.Name("uk.agpt.mirrordeck.showCaptureHistory")
-    static let toggleCaptureHistory = Notification.Name("uk.agpt.mirrordeck.toggleCaptureHistory")
-}
-
 enum MenuBarActions {
     static func mirror(_ device: ADBDevice) {
+        if device.isHarmony { return }
         if device.isApple {
             IOSMirrorStore.shared.start(device: device)
         } else {
@@ -116,7 +104,6 @@ enum MenuBarActions {
                 QuickNotice.show(error ?? "截图失败", symbol: "exclamationmark.triangle.fill", tint: .systemOrange)
                 return
             }
-            CaptureHistory.shared.add(url)
             let copy = UserDefaults.standard.object(forKey: MirrorStore.copyToClipboardKey) as? Bool ?? true
             let copied = copy && MirrorStore.copyToClipboard(url)
             QuickNotice.show(copied ? "\(device.title) 已截图，已复制到剪贴板" : "\(device.title) 已截图",
@@ -493,10 +480,6 @@ private struct TitleBarTrailingContent: View {
 
     var body: some View {
         TitleBarGlassGroup {
-            TitleBarIconButton(symbol: "photo.stack", help: "最近捕获：最近的截图、录屏和动图，可直接拖进聊天窗口") {
-                NotificationCenter.default.post(name: .toggleCaptureHistory, object: nil)
-            }
-            .accessibilityLabel("最近捕获")
             TitleBarIconButton(symbol: "gearshape", help: "设置（⌘,）") {
                 SettingsWindow.show(openSettings)
             }

@@ -45,7 +45,8 @@ final class DeviceLiveStats: ObservableObject {
     private var homePackage = ""
 
     private var process: Process?
-    private var buffer = ""
+    private var outputPipe: Pipe?
+    private var rawBuffer = Data()
     private var lastCPU: (busy: Double, total: Double)?
     private var lastNet: (rx: Double, tx: Double, at: Date)?
     private var sample: [String] = []
@@ -53,10 +54,11 @@ final class DeviceLiveStats: ObservableObject {
     // A first CPU and network reading half a second in, then one every two
     // seconds; the app in front every four, the battery every ten.
     private static let script = """
+    trap 'exit 0' PIPE TERM INT HUP; \
     net() { sed 's/:/ /' /proc/net/dev | grep -vE '^ *(Inter|face|lo )' | sed 's/^ */net /'; }; \
     echo "home $(cmd package resolve-activity --brief -a android.intent.action.MAIN \
       -c android.intent.category.HOME | tail -1 | cut -d/ -f1)"; \
-    head -1 /proc/stat; net; echo @@; sleep 0.5; \
+    head -1 /proc/stat; net; echo @@ || exit 0; sleep 0.5; \
     i=0; while true; do head -1 /proc/stat; net; grep -E '^(MemTotal|MemAvailable):' /proc/meminfo; \
     for z in /sys/class/thermal/thermal_zone*; do read t < $z/type 2>/dev/null; \
       case "$t" in cpu*) read v < $z/temp 2>/dev/null && echo "cputemp $v";; esac; done; \
@@ -74,37 +76,63 @@ final class DeviceLiveStats: ObservableObject {
         | sed -E 's/.*TelephonyDisplayInfo \\{network=([A-Z_]+), overrideNetwork=([A-Z_]+).*/display \\1 \\2/; s/^ *mSignalStrength=.* level=([0-9]).*/celllevel \\1/'; fi; \
     fi; \
     if [ $((i % 5)) -eq 0 ]; then dumpsys battery | grep -E '^  (level|status|temperature):'; fi; \
-    i=$((i + 1)); echo @@; sleep 2; done
+    i=$((i + 1)); echo @@ || break; sleep 2; done
+    """
+
+    // HarmonyOS NEXT / OpenHarmony live telemetry loop (`hidumper` outputs directly to stdout without pipes).
+    private static let harmonyScript = """
+    trap 'exit 0' PIPE TERM INT HUP; \
+    net() { sed 's/:/ /' /proc/net/dev | grep -vE '^ *(Inter|face|lo )' | sed 's/^ */net /'; }; \
+    head -1 /proc/stat; net; echo @@ || exit 0; sleep 0.5; \
+    i=0; while true; do head -1 /proc/stat; net; grep -E '^(MemTotal|MemAvailable):' /proc/meminfo; \
+    if [ $((i % 2)) -eq 0 ]; then echo hmtop; hidumper -s PowerManagerService -a '-s'; \
+      echo hmwin; hidumper -s WindowManagerService -a '-a'; \
+      echo hmps; ps -A -o pid,args; fi; \
+    if [ $((i % 5)) -eq 0 ]; then \
+      echo hmwifi; hidumper -s WifiDevice; \
+      echo hmnet; ip route get 1.1.1.1 2>/dev/null || route -n 2>/dev/null; \
+      echo hmtherm; hidumper -s ThermalService -a '-t'; \
+      echo hmbat; hidumper -s BatteryService -a '-i'; \
+    fi; \
+    i=$((i + 1)); echo @@ || break; sleep 2; done
     """
 
     var running: Bool { process?.isRunning == true }
 
-    func start(serial: String) {
-        guard !running,
-              let tools = Bundle.main.resourceURL?.appendingPathComponent("Tools", isDirectory: true) else { return }
+    func start(serial: String, isHarmony: Bool = false) {
+        guard !running else { return }
         let process = Process()
-        process.executableURL = tools.appendingPathComponent("adb")
-        process.arguments = ["-s", serial, "shell", Self.script]
-        var environment = ProcessInfo.processInfo.environment
-        for key in ["ADB_SERVER_SOCKET", "ANDROID_ADB_SERVER_ADDRESS", "ANDROID_ADB_SERVER_PORT"] {
-            environment.removeValue(forKey: key)
+        if isHarmony {
+            guard let hdc = HDCTool.executableURL() else { return }
+            process.executableURL = hdc
+            process.arguments = ["-t", serial, "shell", Self.harmonyScript]
+            process.environment = HDCTool.environment(for: hdc)
+        } else {
+            guard let tools = Bundle.main.resourceURL?.appendingPathComponent("Tools", isDirectory: true) else { return }
+            process.executableURL = tools.appendingPathComponent("adb")
+            process.arguments = ["-s", serial, "shell", Self.script]
+            var environment = ProcessInfo.processInfo.environment
+            for key in ["ADB_SERVER_SOCKET", "ANDROID_ADB_SERVER_ADDRESS", "ANDROID_ADB_SERVER_PORT"] {
+                environment.removeValue(forKey: key)
+            }
+            process.environment = environment
         }
-        process.environment = environment
         let pipe = Pipe()
         process.standardOutput = pipe
         process.standardError = FileHandle.nullDevice
         process.standardInput = FileHandle.nullDevice
         pipe.fileHandleForReading.readabilityHandler = { [weak self] handle in
             let data = handle.availableData
-            guard !data.isEmpty, let text = String(data: data, encoding: .utf8) else {
+            guard !data.isEmpty else {
                 handle.readabilityHandler = nil
                 return
             }
-            DispatchQueue.main.async { self?.consume(text) }
+            DispatchQueue.main.async { self?.consume(data) }
         }
         do {
             try process.run()
             self.process = process
+            self.outputPipe = pipe
         } catch {
             pipe.fileHandleForReading.readabilityHandler = nil
         }
@@ -112,9 +140,11 @@ final class DeviceLiveStats: ObservableObject {
 
     /// Stops reading; the last values stay shown until new ones come.
     func stop() {
+        outputPipe?.fileHandleForReading.readabilityHandler = nil
+        outputPipe = nil
         if let process, process.isRunning { process.terminate() }
         process = nil
-        buffer = ""
+        rawBuffer.removeAll(keepingCapacity: false)
         sample = []
         lastCPU = nil
         lastNet = nil
@@ -122,11 +152,12 @@ final class DeviceLiveStats: ObservableObject {
 
     deinit { stop() }
 
-    private func consume(_ text: String) {
-        buffer += text
-        while let newline = buffer.firstIndex(of: "\n") {
-            let line = buffer[..<newline].trimmingCharacters(in: .whitespacesAndNewlines)
-            buffer.removeSubrange(...newline)
+    private func consume(_ data: Data) {
+        rawBuffer.append(data)
+        while let newline = rawBuffer.firstIndex(of: 0x0A) {
+            let lineData = rawBuffer.subdata(in: rawBuffer.startIndex..<newline)
+            rawBuffer.removeSubrange(rawBuffer.startIndex...newline)
+            let line = String(decoding: lineData, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
             if line == "@@" {
                 apply(sample)
                 sample = []
@@ -190,6 +221,12 @@ final class DeviceLiveStats: ObservableObject {
             front = !awake ? .asleep : locked ? .locked :
                 (package == nil || package == homePackage) ? .home : .app(package!)
         }
+        if lines.contains("hmtop") {
+            applyHarmonyTopAndWindows(lines)
+        }
+        if lines.contains("hmwifi") {
+            applyHarmonyWifiAndThermal(lines, hottest: &hottest)
+        }
         for line in lines {
             let fields = line.split(whereSeparator: \.isWhitespace)
             guard let key = fields.first else { continue }
@@ -251,11 +288,16 @@ final class DeviceLiveStats: ObservableObject {
                 memoryTotalKB = fields.count > 1 ? Int(fields[1]) : nil
             case "MemAvailable:":
                 memoryAvailableKB = fields.count > 1 ? Int(fields[1]) : nil
-            case "level:":
+            case "level:", "capacity:":
                 battery = fields.count > 1 ? Int(fields[1]) : battery
             case "status:":
                 // BatteryManager: 2 charging, 5 full.
                 if fields.count > 1, let status = Int(fields[1]) { charging = status == 2 || status == 5 }
+            case "chargingStatus:":
+                // HarmonyOS BatteryService: 1 charging (ENABLE), 3 full.
+                if fields.count > 1, let status = Int(fields[1]) { charging = status == 1 || status == 3 }
+            case "pluggedType:":
+                if fields.count > 1, let plugged = Int(fields[1]), plugged > 0 { charging = true }
             case "temperature:":
                 if fields.count > 1, let tenths = Double(fields[1]) { temperature = tenths / 10 }
             default:
@@ -278,6 +320,148 @@ final class DeviceLiveStats: ObservableObject {
             memoryUsed = min(1, max(0, Double(total - available) / Double(total)))
         }
     }
+
+    private func applyHarmonyTopAndWindows(_ lines: [String]) {
+        var awake = true
+        var locked = false
+        var topAppWindow: (name: String, pid: String, zOrd: Int)?
+        var pidToBundle: [String: String] = [:]
+        var section = ""
+        for line in lines {
+            if line.hasPrefix("Current State:") {
+                let state = line.dropFirst("Current State:".count)
+                    .split(whereSeparator: \.isWhitespace).first.map(String.init) ?? ""
+                awake = state == "AWAKE" || state == "DIM"
+            } else if line == "hmwin" {
+                section = "hmwin"
+            } else if line == "hmps" {
+                section = "hmps"
+            } else if line == "hmwifi" || line == "hmtherm" || line == "hmbat" {
+                section = ""
+            } else if section == "hmwin" {
+                if line.hasPrefix("--------") && topAppWindow != nil {
+                    section = ""
+                    continue
+                }
+                let cols = line.split(whereSeparator: \.isWhitespace)
+                guard cols.count >= 8, let zOrd = Int(cols[7]), zOrd >= 0 else { continue }
+                let winName = String(cols[0])
+                let winPid = String(cols[2])
+                let winType = String(cols[4])
+                if winName.hasPrefix("SCBScreenLock") {
+                    locked = true
+                } else if winType == "1" && !winName.hasPrefix("SCB") {
+                    if topAppWindow == nil || zOrd > topAppWindow!.zOrd {
+                        topAppWindow = (winName, winPid, zOrd)
+                    }
+                }
+            } else if section == "hmps" {
+                let cols = line.split(maxSplits: 1, whereSeparator: \.isWhitespace)
+                guard cols.count == 2 else { continue }
+                let pid = String(cols[0])
+                let cmd = cols[1].trimmingCharacters(in: .whitespacesAndNewlines)
+                guard pid.allSatisfy(\.isNumber), cmd.contains("."), !cmd.hasPrefix("/"), !cmd.contains(" ") else { continue }
+                let bundle = String(cmd.split(separator: ":").first ?? Substring(cmd))
+                pidToBundle[pid] = bundle
+            }
+        }
+        if !awake {
+            front = .asleep
+        } else if locked {
+            front = .locked
+        } else if let appWin = topAppWindow {
+            let bundle = pidToBundle[appWin.pid]
+            front = .app(Self.harmonyAppDisplayName(bundleName: bundle, windowName: appWin.name))
+        } else {
+            front = .home
+        }
+    }
+
+    private static func harmonyAppDisplayName(bundleName: String?, windowName: String) -> String {
+        if let bundle = bundleName?.trimmingCharacters(in: .whitespacesAndNewlines), !bundle.isEmpty {
+            let lower = bundle.lowercased()
+            let knownBundles: [String: String] = [
+                "com.huawei.hmos.settings": "设置",
+                "com.huawei.hmos.photos": "图库",
+                "com.huawei.hmos.browser": "浏览器",
+                "com.huawei.hmos.appgallery": "应用市场",
+                "com.huawei.hmos.files": "文件管理",
+                "com.huawei.hmos.filemanager": "文件管理",
+                "com.huawei.hmos.camera": "相机",
+                "com.tencent.wechat": "微信"
+            ]
+            if let hit = knownBundles[lower] { return hit }
+        }
+        return harmonyWindowDisplayName(windowName)
+    }
+
+    private static func harmonyWindowDisplayName(_ raw: String) -> String {
+        let base = raw.replacingOccurrences(of: "\\d+$", with: "", options: .regularExpression).lowercased()
+        let known: [String: String] = [
+            "settings": "设置",
+            "browser": "浏览器",
+            "photos": "图库",
+            "gallery": "图库",
+            "filemanager": "文件管理",
+            "appmarket": "应用市场"
+        ]
+        return known[base] ?? raw.replacingOccurrences(of: "\\d+$", with: "", options: .regularExpression)
+    }
+
+    private func applyHarmonyWifiAndThermal(_ lines: [String], hottest: inout Double?) {
+        wifiKnown = true
+        var connected = false
+        var lastThermalType = ""
+        var inNet = false
+        var fallbackLink: Link = .none
+        for line in lines {
+            if line == "hmnet" {
+                inNet = true
+                continue
+            } else if line == "hmtherm" || line == "hmbat" {
+                inNet = false
+            }
+            if inNet {
+                let lower = line.lowercased()
+                if lower.contains("rmnet") || lower.contains("ccmni") || lower.contains("wwan") || lower.contains("cell") {
+                    fallbackLink = .mobile
+                } else if lower.contains("eth") {
+                    fallbackLink = .ethernet
+                }
+                continue
+            }
+            if line.hasPrefix("WiFi connection status:") {
+                let status = line.dropFirst("WiFi connection status:".count).trimmingCharacters(in: .whitespaces).lowercased()
+                connected = status == "connected"
+                if !connected { wifiRSSI = nil; wifiSpeed = nil; wifiName = nil }
+            } else if line.hasPrefix("Connection.ssid:") {
+                let ssid = line.dropFirst("Connection.ssid:".count).trimmingCharacters(in: CharacterSet(charactersIn: "\" "))
+                wifiName = ssid.isEmpty || ssid == "<unknown ssid>" ? nil : ssid
+            } else if line.hasPrefix("Connection.rssi:") {
+                if let rssi = Int(line.dropFirst("Connection.rssi:".count).trimmingCharacters(in: .whitespaces)),
+                   rssi > -110 && rssi < 0 {
+                    wifiRSSI = rssi
+                }
+            } else if line.hasPrefix("Connection.linkSpeed:") {
+                if let speed = Int(line.dropFirst("Connection.linkSpeed:".count).trimmingCharacters(in: .whitespaces)),
+                   speed > 0 {
+                    wifiSpeed = speed
+                }
+            } else if line.hasPrefix("Type:") {
+                lastThermalType = line.dropFirst("Type:".count).trimmingCharacters(in: .whitespaces).lowercased()
+            } else if line.hasPrefix("Temperature:"), !lastThermalType.isEmpty {
+                if (lastThermalType.contains("soc") || lastThermalType.contains("cpu") || lastThermalType == "system_h"),
+                   let raw = Double(line.dropFirst("Temperature:".count).trimmingCharacters(in: .whitespaces)) {
+                    let celsius = raw > 1000 ? raw / 1000 : raw
+                    if celsius > 5 && celsius < 130 {
+                        hottest = max(hottest ?? 0, celsius)
+                    }
+                }
+                lastThermalType = ""
+            }
+        }
+        link = connected ? .wifi : fallbackLink
+    }
 }
 
 /// One reader per device, kept for a minute after its page is left, so
@@ -299,7 +483,7 @@ final class LiveStatsRegistry {
         pendingStops.removeValue(forKey: device.identity)?.cancel()
         guard device.connected,
               let serial = MirrorStore.preferredTransports(for: device).first?.endpoint else { return }
-        stats(for: device.identity).start(serial: serial)
+        stats(for: device.identity).start(serial: serial, isHarmony: device.isHarmony)
     }
 
     /// The app is quitting: no reader outlives it.

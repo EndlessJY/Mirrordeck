@@ -16,16 +16,21 @@ final class IOSMirrorStore: ObservableObject {
     @Published private(set) var savingCount = 0
     @Published var errors: [String: String] = [:]
     private var windows: [String: IOSMirrorWindow] = [:]
+    private var requests: [String: UUID] = [:]
+    let captureWork = DispatchGroup()
+    private var quitting = false
     /// Devices whose window closed because they were unplugged, by name: the
     /// "已断开" notice goes away when that iPhone is connected again.
     private var unplugged: [String: String] = [:]
     private var connectObserver: NSObjectProtocol?
 
     fileprivate func beginSaving() {
+        captureWork.enter()
         DispatchQueue.main.async { self.savingCount += 1 }
     }
 
     fileprivate func endSaving() {
+        captureWork.leave()
         DispatchQueue.main.async { self.savingCount = max(0, self.savingCount - 1) }
     }
 
@@ -34,7 +39,7 @@ final class IOSMirrorStore: ObservableObject {
             forName: .AVCaptureDeviceWasConnected, object: nil, queue: .main) { [weak self] note in
             guard let self, let device = note.object as? AVCaptureDevice,
                   device.modelID == "iOS Device" else { return }
-            for (id, name) in self.unplugged where name == device.localizedName {
+            for (id, name) in self.unplugged where Self.captureName(name) == Self.captureName(device.localizedName) {
                 self.unplugged.removeValue(forKey: id)
                 self.errors[id] = nil
             }
@@ -43,60 +48,84 @@ final class IOSMirrorStore: ObservableObject {
 
     /// Lets iOS devices appear as capture devices. Done at launch: a device
     /// shows up about a second later.
-    static func enableScreenCaptureDevices() {
+    @discardableResult static func enableScreenCaptureDevices(_ enabled: Bool = true) -> OSStatus {
         var address = CMIOObjectPropertyAddress(
             mSelector: CMIOObjectPropertySelector(kCMIOHardwarePropertyAllowScreenCaptureDevices),
             mScope: CMIOObjectPropertyScope(kCMIOObjectPropertyScopeGlobal),
             mElement: CMIOObjectPropertyElement(kCMIOObjectPropertyElementMain))
-        var allow: UInt32 = 1
-        CMIOObjectSetPropertyData(CMIOObjectID(kCMIOObjectSystemObject), &address, 0, nil,
+        var allow: UInt32 = enabled ? 1 : 0
+        return CMIOObjectSetPropertyData(CMIOObjectID(kCMIOObjectSystemObject), &address, 0, nil,
                                   UInt32(MemoryLayout<UInt32>.size), &allow)
     }
 
-    func start(device: ADBDevice) {
+    func start(device: ADBDevice, chooseSource: Bool = false) {
+        guard !quitting else { return }
         let id = device.identity
         if let window = windows[id] {
             window.bringForward()
             return
         }
         guard !starting.contains(id) else { return }
+        let request = UUID()
+        requests[id] = request
         starting.insert(id)
         errors[id] = nil
-        Self.enableScreenCaptureDevices()
+        let launchScreen = WindowPlaces.launchScreen()
+        let status = Self.enableScreenCaptureDevices()
+        guard status == noErr else {
+            requests.removeValue(forKey: id)
+            starting.remove(id)
+            errors[id] = "macOS 无法启用 USB 屏幕采集（OSStatus \(status)）"
+            return
+        }
         Self.requestAccess { [weak self] granted in
-            guard let self else { return }
+            guard let self, self.requests[id] == request else { return }
             guard granted else {
+                self.requests.removeValue(forKey: id)
                 self.starting.remove(id)
                 self.errors[id] = "需要相机权限才能显示 iPhone 画面：请在“系统设置 › 隐私与安全性 › 相机”中允许幕台。"
                 return
             }
-            Self.findCaptureDevice(named: device.marketName ?? "") { capture, duplicate in
+            Self.findCaptureDevice(for: device, request: request, chooseSource: chooseSource) { capture, failure in
+                guard self.requests[id] == request else { return }
+                self.requests.removeValue(forKey: id)
                 self.starting.remove(id)
                 guard let capture else {
-                    self.errors[id] = duplicate ?
-                        "连接了多台名为“\(device.title)”的设备，无法区分。请在其中一台的“设置 › 通用 › 关于本机 › 名称”中改名后重试。" :
-                        "没有找到这台 iPhone 的画面。请解锁 iPhone，确认已点“信任”，必要时重新插拔数据线。"
+                    self.errors[id] = failure
+                    return
+                }
+                guard capture.isConnected, !self.windows.values.contains(where: { $0.captureID == capture.uniqueID }) else {
+                    self.errors[id] = "所选画面源已断开或正在另一个投屏窗口使用，请重新选择。"
                     return
                 }
                 let window = IOSMirrorWindow(device: device, capture: capture) { [weak self] message in
                     self?.windows.removeValue(forKey: id)
                     self?.open.remove(id)
+                    self?.captureWork.leave()
                     if let message {
                         self?.errors[id] = message
                         self?.unplugged[id] = device.marketName ?? ""
                     }
                 }
-                if let failure = window.startCapture() {
+                self.captureWork.enter()
+                if let failure = window.startCapture(on: launchScreen) {
+                    self.captureWork.leave()
                     self.errors[id] = failure
                     return
                 }
                 self.windows[id] = window
                 self.open.insert(id)
+                var bindings = Self.bindings.filter { $0.value != capture.uniqueID }
+                bindings[id] = capture.uniqueID
+                UserDefaults.standard.set(bindings, forKey: Self.bindingsKey)
             }
         }
     }
 
     func stop(deviceID: String) {
+        requests.removeValue(forKey: deviceID)
+        starting.remove(deviceID)
+        IOSSourcePicker.cancel(for: deviceID)
         windows[deviceID]?.close()
     }
 
@@ -113,7 +142,22 @@ final class IOSMirrorStore: ObservableObject {
     }
 
     func stopAll() {
+        requests.removeAll()
+        for id in starting { IOSSourcePicker.cancel(for: id) }
+        starting.removeAll()
         windows.values.forEach { $0.close() }
+    }
+
+    // AVFoundation also stops sessions during willTerminate. Keep the main
+    // run loop available until our asynchronous stop and export callbacks finish.
+    func prepareForQuit(_ ready: @escaping () -> Void) -> Bool {
+        let pending = !requests.isEmpty || captureWork.wait(timeout: .now()) == .timedOut
+        if quitting { return pending }
+        quitting = true
+        guard pending else { return false }
+        stopAll()
+        captureWork.notify(queue: .main, execute: ready)
+        return true
     }
 
     private static func requestAccess(_ completion: @escaping (Bool) -> Void) {
@@ -127,29 +171,123 @@ final class IOSMirrorStore: ObservableObject {
 
     /// The device's capture device appears up to a few seconds after the
     /// screen-capture switch is turned on.
-    /// Matched by the device name, the one link macOS gives between a capture
-    /// device and the iPhone (its unique ID is a random UUID, not the UDID).
-    /// Two connected iPhones with the same name cannot be told apart, so that
-    /// is reported rather than guessed.
-    private static func findCaptureDevice(named name: String, attempts: Int = 24,
-                                          completion: @escaping (AVCaptureDevice?, Bool) -> Void) {
-        let named = AVCaptureDevice.DiscoverySession(deviceTypes: [.external], mediaType: .muxed,
-                                                     position: .unspecified).devices
-            .filter { $0.modelID == "iOS Device" && $0.localizedName == name }
-        if named.count > 1 {
-            completion(nil, true)
+    static func captureName(_ name: String) -> String {
+        let value = name.precomposedStringWithCompatibilityMapping
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        if value.hasPrefix("“"), value.hasSuffix("”的相机") {
+            return String(value.dropFirst().dropLast(4))
+        }
+        return value
+    }
+
+    fileprivate static func screenSources() -> [AVCaptureDevice] {
+        // Query external muxed capture devices via DiscoverySession (excluding Continuity cameras).
+        // Also scan all external devices filtering by `hasMediaType(.muxed)` to cover CMIO plug-ins
+        // that expose muxed iOS streams without reporting `.muxed` during initial session filtering.
+        let muxedExternal = AVCaptureDevice.DiscoverySession(deviceTypes: [.external], mediaType: .muxed,
+                                                             position: .unspecified).devices
+        let anyExternal = AVCaptureDevice.DiscoverySession(deviceTypes: [.external], mediaType: nil,
+                                                           position: .unspecified).devices
+            .filter { $0.hasMediaType(.muxed) }
+        var ids = Set<String>()
+        return (muxedExternal + anyExternal).filter {
+            $0.modelID == "iOS Device" && $0.isConnected && ids.insert($0.uniqueID).inserted
+        }
+    }
+
+    fileprivate static let discovery = DispatchQueue(label: "mirrordeck.ios-screen-discovery")
+    private static let bindingsKey = "iosMirror.captureSourceByDevice"
+    private static var bindings: [String: String] {
+        UserDefaults.standard.dictionary(forKey: bindingsKey) as? [String: String] ?? [:]
+    }
+
+    private static func findCaptureDevice(for device: ADBDevice, request: UUID, chooseSource: Bool,
+                                          until deadline: Date = Date().addingTimeInterval(12),
+                                          refreshed: Bool = false,
+                                          completion: @escaping (AVCaptureDevice?, String?) -> Void) {
+        discovery.async {
+            let sources = screenSources()
+            let name = device.marketName ?? ""
+            let expected = captureName(name)
+            let matches = sources.filter { !expected.isEmpty && captureName($0.localizedName) == expected }
+            if !matches.isEmpty {
+                DispatchQueue.main.async {
+                    let peers = connectedPeers(named: expected)
+                    guard shared.requests[device.identity] == request, peers.contains(device.identity) else {
+                        completion(nil, nil)
+                        return
+                    }
+                    if chooseSource {
+                        IOSSourcePicker.show(for: device, sources: matches, completion: completion)
+                    } else if let saved = bindings[device.identity] {
+                        if let known = matches.first(where: { $0.uniqueID == saved }) {
+                            completion(known, nil)
+                        } else {
+                            IOSSourcePicker.show(for: device, sources: matches, completion: completion)
+                        }
+                    } else if matches.count == 1 && peers == [device.identity] {
+                        completion(matches[0], nil)
+                    } else {
+                        matchScreenSize(device: device, request: request, peers: peers, sources: matches, completion: completion)
+                    }
+                }
+            } else if Date() >= deadline {
+                let message = sources.isEmpty
+                    ? "USB 已连接，macOS 还没有提供 iPhone 画面。请解锁手机后再点投屏；仍无画面时再重新连接 USB。"
+                    : "macOS 已提供 \(sources.count) 个 iOS 画面源，未匹配到“\(name)”。请核对手机名称后重试。"
+                DispatchQueue.main.async { completion(nil, message) }
+            } else {
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) {
+                    guard shared.requests[device.identity] == request else { return }
+                    var attempted = refreshed
+                    if !refreshed, sources.isEmpty, deadline.timeIntervalSinceNow <= 6,
+                       shared.windows.isEmpty, shared.savingCount == 0, shared.requests.count == 1 {
+                        // Re-register this process for CMIO discovery once. Never
+                        // withdraw an active mirror or another request's sources.
+                        attempted = true
+                        enableScreenCaptureDevices(false)
+                        let status = enableScreenCaptureDevices()
+                        if status != noErr {
+                            completion(nil, "macOS 重新发现 USB 画面源失败（OSStatus \(status)）")
+                            return
+                        }
+                    }
+                    findCaptureDevice(for: device, request: request, chooseSource: chooseSource,
+                                      until: deadline, refreshed: attempted, completion: completion)
+                }
+            }
+        }
+    }
+
+    private static func connectedPeers(named name: String) -> Set<String> {
+        let devices = DeviceStore.shared.report?.devices ?? []
+        return Set(devices.filter {
+            $0.isApple && $0.connected && captureName($0.marketName ?? "") == name
+        }.map(\.identity))
+    }
+
+    private static func matchScreenSize(device: ADBDevice, request: UUID, peers: Set<String>, sources: [AVCaptureDevice],
+                                        completion: @escaping (AVCaptureDevice?, String?) -> Void) {
+        let unavailable = "无法确认同名 iPhone 的画面来源。请解锁目标手机，再点投屏。"
+        guard peers.contains(device.identity), sources.count <= peers.count else {
+            completion(nil, unavailable)
             return
         }
-        if let match = named.first {
-            completion(match, false)
-            return
-        }
-        if attempts <= 0 {
-            completion(nil, false)
-            return
-        }
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) {
-            findCaptureDevice(named: name, attempts: attempts - 1, completion: completion)
+        Worker.run("ios_screen_sizes", payload: ["serials": peers.sorted().joined(separator: " ")]) { result in
+            guard shared.requests[device.identity] == request else { completion(nil, nil); return }
+            var targetSize: [Int]?
+            if case let .success(response) = result, let sizes = response["sizes"] as? [String: [Int]],
+               Set(sizes.keys) == peers, let target = sizes[device.identity], target.count == 2,
+               sizes.values.filter({ $0 == target }).count == 1 {
+                targetSize = target
+            }
+            IOSSourcePicker.show(for: device, sources: sources, matching: targetSize) { source, error in
+                guard connectedPeers(named: captureName(device.marketName ?? "")) == peers else {
+                    completion(nil, unavailable)
+                    return
+                }
+                completion(source, error)
+            }
         }
     }
 }
@@ -157,6 +295,7 @@ final class IOSMirrorStore: ObservableObject {
 /// What the window's title bar and overlay show.
 final class IOSMirrorModel: ObservableObject {
     @Published var pinned = false
+    @Published var audioAllowed = true
     @Published var audioOn = false
     @Published var captureKind: String?        // "record" or "gif"
     @Published var countdown = 0
@@ -172,6 +311,7 @@ final class IOSMirrorWindow: NSObject, NSWindowDelegate, AVCaptureVideoDataOutpu
                              AVCaptureFileOutputRecordingDelegate {
     let device: ADBDevice
     private var capture: AVCaptureDevice
+    var captureID: String { capture.uniqueID }
     private let onClose: (String?) -> Void
     private let model = IOSMirrorModel()
     private let session = AVCaptureSession()
@@ -183,10 +323,13 @@ final class IOSMirrorWindow: NSObject, NSWindowDelegate, AVCaptureVideoDataOutpu
     private let sessionQueue = DispatchQueue(label: "uk.agpt.mirrordeck.ios.session")
     private var latestFrame: CVPixelBuffer?
     private var window: NSWindow?
-    private var previewLayer: AVCaptureVideoPreviewLayer?
+    private let previewLayer = AVSampleBufferDisplayLayer()
     private var frameSize = CGSize.zero
     private var closing = false
+    private var tearingDown = false
+    private var reconnectGeneration = 0
     private var disconnectObserver: NSObjectProtocol?
+    private var defaultsObserver: NSObjectProtocol?
     private var countdownTimer: Timer?
     private var recordingSource: URL?
     private var recordingDestination: URL?
@@ -203,7 +346,7 @@ final class IOSMirrorWindow: NSObject, NSWindowDelegate, AVCaptureVideoDataOutpu
     }
 
     /// nil when the picture is starting; otherwise why it cannot.
-    func startCapture() -> String? {
+    func startCapture(on screen: NSScreen?) -> String? {
         do {
             let input = try AVCaptureDeviceInput(device: capture)
             guard session.canAddInput(input) else { return "这台 iPhone 的画面正被其他应用使用（如 QuickTime），请先关闭后再试。" }
@@ -213,11 +356,16 @@ final class IOSMirrorWindow: NSObject, NSWindowDelegate, AVCaptureVideoDataOutpu
         }
         videoOutput.alwaysDiscardsLateVideoFrames = true
         videoOutput.setSampleBufferDelegate(self, queue: frameQueue)
-        if session.canAddOutput(videoOutput) { session.addOutput(videoOutput) }
+        guard session.canAddOutput(videoOutput) else { return "无法建立 iPhone 视频输出" }
+        session.addOutput(videoOutput)
+        // The USB source's default YUV conversion can clip light greys to white.
+        // Use the same RGB frames for the live preview and screenshots.
+        IOSPreviewFrames.useRGB(on: videoOutput)
         if session.canAddOutput(movieOutput) { session.addOutput(movieOutput) }
+        model.audioAllowed = true
         audioPreview.volume = 0
         if session.canAddOutput(audioPreview) { session.addOutput(audioPreview) }
-        makeWindow()
+        makeWindow(on: screen)
         watchDisconnect()
         sessionQueue.async { [session] in session.startRunning() }
         return nil
@@ -231,50 +379,63 @@ final class IOSMirrorWindow: NSObject, NSWindowDelegate, AVCaptureVideoDataOutpu
         if let observer = disconnectObserver { NotificationCenter.default.removeObserver(observer) }
         disconnectObserver = NotificationCenter.default.addObserver(
             forName: .AVCaptureDeviceWasDisconnected, object: capture, queue: .main) { [weak self] _ in
-            self?.reconnect(uniqueID: self?.capture.uniqueID ?? "", attempts: 24)
+            guard let self else { return }
+            self.reconnectGeneration &+= 1
+            let generation = self.reconnectGeneration
+            self.reconnect(uniqueID: self.capture.uniqueID, attempts: 24, generation: generation)
         }
     }
 
-    private func reconnect(uniqueID: String, attempts: Int) {
-        guard !closing else { return }
-        let back = AVCaptureDevice.DiscoverySession(deviceTypes: [.external], mediaType: .muxed,
-                                                    position: .unspecified).devices
-            .first { $0.uniqueID == uniqueID && $0.isConnected }
-        guard let back else {
-            if attempts <= 0 {
-                finish(message: "\(device.title) 已断开。")
-            } else {
-                DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) { [weak self] in
-                    self?.reconnect(uniqueID: uniqueID, attempts: attempts - 1)
+    private func reconnect(uniqueID: String, attempts: Int, generation: Int) {
+        guard !closing, generation == reconnectGeneration else { return }
+        IOSMirrorStore.discovery.async { [weak self] in
+            let back = IOSMirrorStore.screenSources().first { $0.uniqueID == uniqueID }
+            DispatchQueue.main.async {
+                guard let self, !self.closing, generation == self.reconnectGeneration else { return }
+                guard let back else {
+                    if attempts <= 0 {
+                        self.finish(message: "\(self.device.title) 已断开。")
+                    } else {
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) { [weak self] in
+                            self?.reconnect(uniqueID: uniqueID, attempts: attempts - 1, generation: generation)
+                        }
+                    }
+                    return
+                }
+                let isRecording = self.movieOutput.isRecording
+                self.sessionQueue.async { [weak self, session = self.session] in
+                    guard let self else { return }
+                    let keepExistingInput = isRecording && session.inputs.contains {
+                        ($0 as? AVCaptureDeviceInput)?.device === back
+                    }
+                    if keepExistingInput {
+                        if !session.isRunning { session.startRunning() }
+                        DispatchQueue.main.async { [weak self] in
+                            guard let self, !self.closing, generation == self.reconnectGeneration else { return }
+                            self.capture = back
+                            self.watchDisconnect()
+                        }
+                        return
+                    }
+                    guard let input = try? AVCaptureDeviceInput(device: back) else {
+                        DispatchQueue.main.async { [weak self] in
+                            guard let self, !self.closing, generation == self.reconnectGeneration else { return }
+                            self.finish(message: "\(self.device.title) 已断开。")
+                        }
+                        return
+                    }
+                    session.beginConfiguration()
+                    session.inputs.forEach { session.removeInput($0) }
+                    if session.canAddInput(input) { session.addInput(input) }
+                    session.commitConfiguration()
+                    if !session.isRunning { session.startRunning() }
+                    DispatchQueue.main.async { [weak self] in
+                        guard let self, !self.closing, generation == self.reconnectGeneration else { return }
+                        self.capture = back
+                        self.watchDisconnect()
+                    }
                 }
             }
-            return
-        }
-        // If the exact same capture device re-attached while a recording is still
-        // running, keep the existing input attached so the recording is not cut.
-        let keepExistingInput = movieOutput.isRecording && session.inputs.contains {
-            ($0 as? AVCaptureDeviceInput)?.device === back
-        }
-        if keepExistingInput {
-            capture = back
-            watchDisconnect()
-            sessionQueue.async { [session] in
-                if !session.isRunning { session.startRunning() }
-            }
-            return
-        }
-        guard let input = try? AVCaptureDeviceInput(device: back) else {
-            finish(message: "\(device.title) 已断开。")
-            return
-        }
-        capture = back
-        watchDisconnect()
-        sessionQueue.async { [session] in
-            session.beginConfiguration()
-            session.inputs.forEach { session.removeInput($0) }
-            if session.canAddInput(input) { session.addInput(input) }
-            session.commitConfiguration()
-            if !session.isRunning { session.startRunning() }
         }
     }
 
@@ -306,7 +467,7 @@ final class IOSMirrorWindow: NSObject, NSWindowDelegate, AVCaptureVideoDataOutpu
 
     // MARK: Window
 
-    private func makeWindow() {
+    private func makeWindow(on target: NSScreen?) {
         let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 380, height: 820),
                               styleMask: [.titled, .closable, .miniaturizable, .resizable],
                               backing: .buffered, defer: false)
@@ -320,8 +481,7 @@ final class IOSMirrorWindow: NSObject, NSWindowDelegate, AVCaptureVideoDataOutpu
         let content = NSView(frame: window.contentLayoutRect)
         content.wantsLayer = true
         content.layer?.backgroundColor = NSColor.black.cgColor
-        let preview = AVCaptureVideoPreviewLayer(session: session)
-        previewLayer = preview
+        let preview = previewLayer
         preview.videoGravity = .resizeAspect
         preview.frame = content.bounds
         preview.autoresizingMask = [.layerWidthSizable, .layerHeightSizable]
@@ -360,20 +520,30 @@ final class IOSMirrorWindow: NSObject, NSWindowDelegate, AVCaptureVideoDataOutpu
         // Set again once added, as the Android window does: the bar is then
         // exactly 27 points instead of AppKit's taller default.
         bar.frame = NSRect(x: 0, y: 0, width: 360, height: 27)
-        window.center()
+        if let screen = target.flatMap({ NSScreen.screens.contains($0) ? $0 : nil }) ?? WindowPlaces.launchScreen() {
+            let bounds = screen.visibleFrame
+            var frame = window.frame
+            frame.size.height = min(frame.height, bounds.height)
+            frame.size.width = min(frame.width, bounds.width)
+            frame.origin = NSPoint(x: (bounds.midX - frame.width / 2).rounded(),
+                                   y: (bounds.midY - frame.height / 2).rounded())
+            window.setFrame(frame, display: false)
+        } else {
+            window.center()
+        }
         self.window = window
         NSApp.activate()
         window.makeKeyAndOrderFront(nil)
     }
 
     /// Sized like the Android mirror window (scrcpy): the picture scaled to
-    /// fit the primary screen's usable area less a 96-point margin, with the
+    /// fit its current screen's usable area less a 96-point margin, with the
     /// title bar and tools above it. Resizing keeps the device's proportions,
     /// so there are no black bars.
     private func fitWindow(width: Int, height: Int, keepPlace: Bool = false) {
         guard let window, let content = window.contentView, width > 0, height > 0 else { return }
         let ratio = CGFloat(width) / CGFloat(height)
-        let screen = NSScreen.screens.first?.visibleFrame ?? window.screen?.visibleFrame ?? .zero
+        guard let screen = (window.screen ?? WindowPlaces.launchScreen())?.visibleFrame else { return }
         let bounds = NSSize(width: max(0, screen.width - 96), height: max(0, screen.height - 96))
         var picture = NSSize(width: min(CGFloat(width), bounds.width),
                              height: min(CGFloat(height), bounds.height))
@@ -411,6 +581,10 @@ final class IOSMirrorWindow: NSObject, NSWindowDelegate, AVCaptureVideoDataOutpu
             NotificationCenter.default.removeObserver(observer)
             disconnectObserver = nil
         }
+        if let observer = defaultsObserver {
+            NotificationCenter.default.removeObserver(observer)
+            defaultsObserver = nil
+        }
         // Stays alive until the capture is fully torn down: releasing the
         // window and its preview while the session is still stopping on its
         // queue blocks the main thread.
@@ -419,6 +593,12 @@ final class IOSMirrorWindow: NSObject, NSWindowDelegate, AVCaptureVideoDataOutpu
         if movieOutput.isRecording {
             // The recording is finished and saved, then the session stops.
             movieOutput.stopRecording()
+            // Safety fallback: if AVFoundation fails to invoke the recording
+            // delegate (e.g. abrupt USB disconnect), guarantee tearDown & release keepAlive.
+            DispatchQueue.main.asyncAfter(deadline: .now() + 6.0) { [weak self] in
+                guard let self, !self.tearingDown else { return }
+                self.tearDown()
+            }
         } else {
             tearDown()
         }
@@ -427,15 +607,18 @@ final class IOSMirrorWindow: NSObject, NSWindowDelegate, AVCaptureVideoDataOutpu
     /// Stops the session off the main thread, then detaches the preview and
     /// lets the store forget this window.
     private func tearDown() {
+        guard !tearingDown else { return }
+        tearingDown = true
         let message = closeMessage
-        frameQueue.async { [weak self] in self?.latestFrame = nil }
         sessionQueue.async { [weak self, session] in
             session.stopRunning()
             DispatchQueue.main.async {
                 guard let self else { return }
                 self.videoOutput.setSampleBufferDelegate(nil, queue: nil)
-                self.previewLayer?.session = nil
-                self.previewLayer = nil
+                self.frameQueue.async {
+                    self.latestFrame = nil
+                    self.previewLayer.sampleBufferRenderer.flush(removingDisplayedImage: true, completionHandler: nil)
+                }
                 self.window?.contentView = nil
                 self.onClose(message)
                 self.keepAlive = nil
@@ -449,6 +632,7 @@ final class IOSMirrorWindow: NSObject, NSWindowDelegate, AVCaptureVideoDataOutpu
                        from connection: AVCaptureConnection) {
         guard let frame = CMSampleBufferGetImageBuffer(sampleBuffer) else { return }
         latestFrame = frame
+        IOSPreviewFrames.display(sampleBuffer, on: previewLayer)
         // Sized on the first frame, and again when the device turns between
         // portrait and landscape.
         let size = CGSize(width: CVPixelBufferGetWidth(frame), height: CVPixelBufferGetHeight(frame))
@@ -469,6 +653,7 @@ final class IOSMirrorWindow: NSObject, NSWindowDelegate, AVCaptureVideoDataOutpu
     }
 
     private func toggleSound() {
+        guard model.audioAllowed else { return }
         model.audioOn.toggle()
         audioPreview.volume = model.audioOn ? 1 : 0
     }
@@ -801,7 +986,6 @@ final class IOSMirrorWindow: NSObject, NSWindowDelegate, AVCaptureVideoDataOutpu
     /// Saved: the thumbnail shrinks into the corner, and the file is copied
     /// and revealed as the settings say, as in the Android window.
     private func delivered(_ url: URL) {
-        CaptureHistory.shared.add(url)
         let copy = UserDefaults.standard.object(forKey: MirrorStore.copyToClipboardKey) as? Bool ?? true
         let reveal = UserDefaults.standard.object(forKey: MirrorStore.revealInFinderKey) as? Bool ?? false
         let copied = copy && MirrorStore.copyToClipboard(url)
@@ -972,13 +1156,14 @@ private struct IOSMirrorToolbar: View {
                     .font(.system(size: 16, weight: .medium))
             }
             IOSToolButton(
-                help: model.audioOn ? "关闭声音" : "播放声音",
-                active: model.audioOn,
+                help: !model.audioAllowed ? "未播放设备声音，请在设置中开启" :
+                      (model.audioOn ? "关闭声音" : "播放声音"),
+                active: model.audioAllowed && model.audioOn,
                 recording: false,
-                enabled: true,
+                enabled: model.audioAllowed,
                 action: sound
             ) {
-                Image(systemName: model.audioOn ? "speaker.wave.2.fill" : "speaker.slash")
+                Image(systemName: model.audioAllowed && model.audioOn ? "speaker.wave.2.fill" : "speaker.slash")
                     .font(.system(size: 16, weight: .medium))
             }
             IOSToolButton(

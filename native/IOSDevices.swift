@@ -28,7 +28,7 @@ final class AppleDeviceMonitor {
                               "ProgName": "Mirrordeck"], to: handle) {
                     while !stopped, let message = Self.receive(from: handle) {
                         let type = message["MessageType"] as? String
-                        if type == "Attached" || type == "Detached" {
+                        if type == "Attached" || type == "Detached" || type == "Paired" {
                             DispatchQueue.main.async { [weak self] in self?.onChange?() }
                         }
                     }
