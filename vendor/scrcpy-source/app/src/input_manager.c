@@ -145,7 +145,9 @@ static inline void sc_lanadb_invalidate_input_cache(void) {
 static bool lanadb_arrow_swipe_enabled(void);
 static bool lanadb_enter_newline_enabled(void);
 void sc_lanadb_flush_pending(void);
-bool sc_lanadb_send_enter(bool release_ctrl);
+uint32_t sc_lanadb_ms_since_last_paste(void);
+bool sc_lanadb_send_enter(bool release_ctrl, bool release_meta);
+bool sc_lanadb_is_ime_composing(void);
 
 // LANADB: clear recent-typing state when the user clicks or navigates away,
 // so the next Space re-checks whether the phone's keyboard is still up.
@@ -572,8 +574,60 @@ lanadb_tap_release(void *userdata, SDL_TimerID timer, Uint32 interval) {
 // LANADB: inject a bare KEYCODE_ENTER (for Cmd+Enter / Ctrl+Enter send or
 // search). Called both from titlebar.m's AppKit keyMonitor (so macOS never
 // swallows Cmd+Return in performKeyEquivalent:) and as a fallback from SDL.
+#define MIRRORDECK_ENTER_AFTER_PASTE_MS 60
+
+static struct {
+    struct sc_input_manager *im;
+    bool release_ctrl;
+    bool release_meta;
+    SDL_TimerID timer;
+} lanadb_enter_state;
+
+static void
+lanadb_inject_enter_now(struct sc_input_manager *im, bool release_ctrl,
+                        bool release_meta) {
+    if (!im || im != lanadb_input_manager || !im->controller || !im->kp
+            || im->camera || im->screen->paused || im->disconnected) {
+        return;
+    }
+    if (release_ctrl) {
+        // Release any Ctrl modifier already forwarded to Android when the user
+        // pressed Ctrl before Enter, so apps see a clean bare KEYCODE_ENTER.
+        push_keycode(im, AKEYCODE_CTRL_LEFT, false, 0, "CTRL_LEFT");
+        push_keycode(im, AKEYCODE_CTRL_RIGHT, false, 0, "CTRL_RIGHT");
+    }
+    if (release_meta) {
+        // Right Cmd is not in default shortcut_mods and may have been forwarded
+        // to Android as META_RIGHT; release both Meta keys before Enter.
+        push_keycode(im, AKEYCODE_META_LEFT, false, 0, "META_LEFT");
+        push_keycode(im, AKEYCODE_META_RIGHT, false, 0, "META_RIGHT");
+    }
+    send_keycode(im, AKEYCODE_ENTER, SC_ACTION_DOWN, "ENTER");
+    send_keycode(im, AKEYCODE_ENTER, SC_ACTION_UP, "ENTER");
+    LOGI("LANADB: send enter (release_ctrl=%d, release_meta=%d)",
+         release_ctrl ? 1 : 0, release_meta ? 1 : 0);
+}
+
+static Uint32 SDLCALL
+lanadb_delayed_enter_cb(void *userdata, SDL_TimerID timer, Uint32 interval) {
+    (void) userdata;
+    (void) interval;
+    if (lanadb_enter_state.timer == timer) {
+        lanadb_enter_state.timer = 0;
+        lanadb_inject_enter_now(lanadb_enter_state.im,
+                                lanadb_enter_state.release_ctrl,
+                                lanadb_enter_state.release_meta);
+    }
+    return 0;
+}
+
 bool
-sc_lanadb_send_enter(bool release_ctrl) {
+sc_lanadb_is_ime_composing(void) {
+    return lanadb_input_manager && lanadb_input_manager->ime_composing;
+}
+
+bool
+sc_lanadb_send_enter(bool release_ctrl, bool release_meta) {
     struct sc_input_manager *im = lanadb_input_manager;
     if (!im || !im->controller || !im->kp || im->camera
             || im->screen->paused || im->disconnected) {
@@ -581,15 +635,24 @@ sc_lanadb_send_enter(bool release_ctrl) {
     }
     lanadb_invalidate_typing_context(im);
     sc_lanadb_flush_pending();
-    if (release_ctrl) {
-        // Release any Ctrl modifier already forwarded to Android when the user
-        // pressed Ctrl before Enter, so apps see a clean bare KEYCODE_ENTER.
-        push_keycode(im, AKEYCODE_CTRL_LEFT, false, 0, "CTRL_LEFT");
-        push_keycode(im, AKEYCODE_CTRL_RIGHT, false, 0, "CTRL_RIGHT");
+    if (lanadb_enter_state.timer) {
+        SDL_RemoveTimer(lanadb_enter_state.timer);
+        lanadb_enter_state.timer = 0;
     }
-    send_keycode(im, AKEYCODE_ENTER, SC_ACTION_DOWN, "ENTER");
-    send_keycode(im, AKEYCODE_ENTER, SC_ACTION_UP, "ENTER");
-    LOGI("LANADB: send enter (release_ctrl=%d)", release_ctrl ? 1 : 0);
+    uint32_t since_paste = sc_lanadb_ms_since_last_paste();
+    if (since_paste < MIRRORDECK_ENTER_AFTER_PASTE_MS) {
+        uint32_t delay = MIRRORDECK_ENTER_AFTER_PASTE_MS - since_paste;
+        lanadb_enter_state.im = im;
+        lanadb_enter_state.release_ctrl = release_ctrl;
+        lanadb_enter_state.release_meta = release_meta;
+        lanadb_enter_state.timer =
+            SDL_AddTimer(delay, lanadb_delayed_enter_cb, NULL);
+        if (lanadb_enter_state.timer) {
+            LOGI("LANADB: defer enter by %ums after paste", delay);
+            return true;
+        }
+    }
+    lanadb_inject_enter_now(im, release_ctrl, release_meta);
     return true;
 }
 
@@ -748,7 +811,7 @@ sc_input_manager_process_key(struct sc_input_manager *im,
     bool super = mod & SDL_KMOD_GUI;
     if (is_enter && (ctrl || super) && !shift && !alt) {
         if (down && !repeat) {
-            sc_lanadb_send_enter(ctrl);
+            sc_lanadb_send_enter(ctrl, super);
         }
         return;
     }
@@ -1537,6 +1600,10 @@ sc_input_manager_process_file(struct sc_input_manager *im,
 static void
 sc_input_manager_on_device_disconnected(struct sc_input_manager *im) {
     im->disconnected = true;
+    if (lanadb_enter_state.timer) {
+        SDL_RemoveTimer(lanadb_enter_state.timer);
+        lanadb_enter_state.timer = 0;
+    }
 
     struct sc_fps_counter *fps_counter = &im->screen->fps_counter;
     if (sc_fps_counter_is_started(fps_counter)) {

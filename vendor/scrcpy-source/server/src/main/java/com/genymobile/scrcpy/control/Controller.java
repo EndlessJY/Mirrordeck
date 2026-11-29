@@ -742,7 +742,10 @@ public class Controller implements AsyncProcessor, VirtualDisplayListener {
 
         // On Android >= 7, also press the PASTE key if requested
         if (paste && Build.VERSION.SDK_INT >= AndroidVersions.API_24_ANDROID_7_0 && supportsInputEvents) {
-            pressReleaseKeycode(KeyEvent.KEYCODE_PASTE, Device.INJECT_MODE_ASYNC);
+            // LANADB: wait for the target window to finish consuming PASTE before
+            // subsequent control messages (e.g. KEYCODE_ENTER on Cmd/Ctrl+Enter)
+            // are injected, avoiding clipboard-paste vs Enter races.
+            pressReleaseKeycode(KeyEvent.KEYCODE_PASTE, Device.INJECT_MODE_WAIT_FOR_FINISH);
         }
 
         if (sequence != ControlMessage.SEQUENCE_INVALID) {

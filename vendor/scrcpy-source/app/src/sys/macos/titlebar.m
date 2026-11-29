@@ -10,7 +10,8 @@ void sc_audio_player_set_muted(bool muted);
 bool sc_lanadb_set_audio_capture(bool enabled);
 bool sc_lanadb_set_display_power(bool on);
 bool sc_lanadb_press_key(int keycode);
-bool sc_lanadb_send_enter(bool release_ctrl);
+bool sc_lanadb_send_enter(bool release_ctrl, bool release_meta);
+bool sc_lanadb_is_ime_composing(void);
 bool sc_lanadb_tap_center(void);
 bool sc_lanadb_content_size(int *width, int *height);
 // LANADB: on-demand recording of single-app windows.
@@ -609,8 +610,15 @@ enum {
         // Cmd+Return, and work in both main mirror and single-app windows.
         if ((event.keyCode == 36 || event.keyCode == 76)
                 && (held == NSEventModifierFlagCommand || held == NSEventModifierFlagControl)) {
+            NSResponder *responder = window.firstResponder;
+            BOOL hasMarkedText = [responder conformsToProtocol:@protocol(NSTextInputClient)]
+                && [(id<NSTextInputClient>)responder hasMarkedText];
+            if (sc_lanadb_is_ime_composing() || hasMarkedText) {
+                return event;
+            }
             if (event.type == NSEventTypeKeyDown && !event.isARepeat) {
-                sc_lanadb_send_enter(held == NSEventModifierFlagControl);
+                sc_lanadb_send_enter(held == NSEventModifierFlagControl,
+                                     held == NSEventModifierFlagCommand);
             }
             return nil;
         }
